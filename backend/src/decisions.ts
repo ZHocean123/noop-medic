@@ -113,10 +113,14 @@ Reply with only a \`\`\`json block: {"verdict": "...", "answer": "...", "reason"
   return ask(prompt, cfg, P("logs", "runs", `${id}-judge.log`));
 }
 
-/** Leading option letter(s)/number(s) of an answer ("B: merge…" → "B"; "1,3" → "1,3"; "A,B" → "A,B"); free text → whole text, lower-cased. */
+/** Leading option letter(s)/number(s) of an answer ("B: merge…" → "B"; "1,3" → "1,3"; "A,B" → "A,B"); free text → whole text, lower-cased.
+ *  A letter list ("A,B", "A，B") is read only when it is the whole answer: "B, a small fix first", "B，A 不行" and
+ *  "A, I agree" are sentences whose pick is the first letter, not a pick of every letter before the first comma. */
 export function choice(s: string | undefined): string {
   const t = (s ?? "").trim();
-  const m = t.match(/^([A-Za-z](?:\s*[,，]\s*[A-Za-z])*|\d+(?:\s*[,，]\s*\d+)*)(?=$|[\s:：.)、,，])/);
+  const letters = t.match(/^([A-Za-z](?:\s*[,，]\s*[A-Za-z])+)\s*[.。!！]?$/);
+  if (letters) return letters[1].replace(/\s/g, "").replace(/，/g, ",").toUpperCase();
+  const m = t.match(/^([A-Za-z]|\d+(?:\s*[,，]\s*\d+)*)(?=$|[\s:：.)、,，])/);
   return m ? m[1].replace(/\s/g, "").replace(/，/g, ",").toUpperCase() : t.toLowerCase();
 }
 

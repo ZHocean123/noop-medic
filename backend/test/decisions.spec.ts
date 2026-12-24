@@ -244,6 +244,18 @@ test("multi-select answers by position or 全部 pick the offered options (D-002
   expect(pickedLabels(letters, "A,B")).toEqual(["A", "B"]);
   expect(answerAccepts(letters, "B", "A,B")).toBe(true);
   expect(pickedLabels(letters, "A,1")).toEqual(["A"]);
+  // a letter list only when it is the whole answer: these sentences start with a letter + comma but pick only that letter
+  expect(pickedLabels(letters, "B, a small fix first")).toEqual(["B"]);
+  expect(answerAccepts(letters, "A", "B, a small fix first")).toBe(false);
+  expect(answerAccepts(letters, "B", "B, a small fix first")).toBe(true);
+  expect(pickedLabels(letters, "B，A 不行")).toEqual(["B"]);
+  expect(answerAccepts(letters, "A", "B，A 不行")).toBe(false);
+  expect(pickedLabels(letters, "A, I agree")).toEqual(["A"]);
+  expect(answerAccepts(letters, "A", "A, I agree")).toBe(true);
+  expect(pickedLabels(letters, "A, B.")).toEqual(["A", "B"]);
+  expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B, a small fix first")).toContain("> B: request changes");
+  expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B, a small fix first")).not.toContain("A: merge now");
+  expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B，A 不行")).not.toContain("A: merge now");
 });
 test("chosenOptions quotes the picked option text (D-1180)", () => {
   const opts = "A: 不接受，回复作者在应用侧实现 — 不新增公开 API | B: 接受这个 API — 长期兼容 | C: 只接受部分平台";
