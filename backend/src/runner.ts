@@ -1,5 +1,7 @@
 // Builds the prompt for an agent, runs Claude Code / Codex headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
+import { scoped } from "./scope";
+import { usesTaskTmp } from "./tasktmp";
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -7,7 +9,7 @@ import { codexMessage, codexTurnError } from "./codex-output";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
 import { claudeDisallowed } from "./gates";
@@ -83,10 +85,11 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
-  "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "difficulty": "hard if it needs deep engineering/design work", "requires": "a capability tag only when it cannot run elsewhere: os:macos (macOS), ios (iOS simulator), android (Android emulator), os:windows|windows-vm (Windows), bench (benchmarks); omit otherwise"}]
+  "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "difficulty": "hard if it needs deep engineering/design work", "requires": "a capability tag only when it cannot run elsewhere: os:macos (macOS), ios (iOS simulator), android (Android emulator), os:windows|windows-vm (Windows), bench (benchmarks). Use only these words, and one machine must have all of them; a need without a tag (a real phone) goes in the body; omit otherwise"}]
 }
 Write summary, question, options in the owner's language (${L("English", "Simplified Chinese")} unless the owner writes otherwise), plain text, no emoji; keep identifiers, links and code as they are.
 Only use needs_decision after doing all preparation that does not depend on the answer.
+When what you did makes an open card pointless (yours or another agent's: you closed, merged or replaced the PR it asks about), withdraw it so the owner does not answer it for nothing: \`noop withdraw D-0001 "<one-line reason in the owner's language>"\`. It approves nothing and wakes the task that asked.
 A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows): add that check as a followup with its \`requires\` tag and a definition of done, and name the open check in one short clause of the summary.
 If this task is a followup of a task that is still open (source followup:<id>) and you find a code change is needed, do not open a parallel PR for the same change: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
 Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
@@ -129,7 +132,7 @@ ${rosterLine()}
 
 # External signature (MANDATORY)
 Anything you post outside the hub — GitHub PR/issue/review comments, PR descriptions, Slack, Discord, email, OKR entries — must end with this exact line, after a blank line:
-${signature(agent, host, cfg)}
+${signature(agent, host, cfg, meta.model)}
 Git commits you create must carry the trailer:  Agent: ${agent}
 Outside the hub you are Noop: never use your agent name (${agentName(agent)}) or any other agent's name in GitHub text, commits or messages.
 
@@ -150,10 +153,6 @@ ${body}
 
 ${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
 }
-
-/** Past max_followup_depth a result's followups are not created (it stops runaway chains); the run is told up front. */
-export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: Cfg): boolean =>
-  Number(meta.depth ?? 0) + 1 > (cfg.fleet?.max_followup_depth ?? 4);
 
 const FOLLOWUP_LIMIT_NOTE = `
 
@@ -264,13 +263,14 @@ export function startModel(cli: string, cmd: string[], codexHome?: string): stri
 
 /** Where the task runs and where scratch goes. Every Noop working copy lives under ~/.noop/work so the owner can
  *  delete them all at once; the owner's own checkouts (and the folders around them) are never written to. */
-export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT): string {
+export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT, platform: string = process.platform): string {
   const ws = meta.workspace || root;
   const repoLine = !meta.repo || !meta.workspace ? ws
     : !statSync(join(ws, ".git"), { throwIfNoEntry: false })?.isFile() // a linked worktree has a .git file, a clone a folder
     ? `${ws} — a folder for this task; Noop made no git worktree of ${meta.repo} in it. If you need the code and it is not there yet, clone it into this folder.`
     : `${ws} — your own git worktree of ${meta.repo}, made by Noop for this task (detached at the remote's default branch: fetch and create your branch here). The owner has their own checkout of it: never switch its branch, write files in it, or create worktrees or folders inside it or next to it (no \`../<repo>-x\`).`;
-  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`;
+  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`
+    + (usesTaskTmp(platform) ? ` Temporary files go in $TMPDIR (this task's own folder, removed after the task closes; \`mktemp\` uses it), never in /tmp: it is a small memory disk shared by every agent here, and once it is full their commands lose all output. Tell subagents the same.` : "");
 }
 
 /** Running agent processes by task id (so the owner can cancel one). */
@@ -322,6 +322,8 @@ const UNREACHABLE = /Can't reach the API server|workspace routing discovery (?:f
 export const STALLED = "\n[stalled]";
 /** Marker for a process stopped at its work deadline so the caller can run checkpoint recovery. */
 export const RUN_LIMIT = "\n[run-limit]";
+/** Marks a run ended by SIGKILL, which never comes from us: the machine ran out of memory (backend/src/scope.ts). */
+export const KILLED = "\n[killed]";
 
 /** The MCP flags and environment of one run. Keys (shared ones from the team, or this machine's own variables) never
  *  go on the command line: Claude reads a private 0600 file that is removed when the run ends, Codex gets them in its
@@ -354,7 +356,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // a measurement holds this host (backend/src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
   const input = promptStdin(prompt);
-  const proc = Bun.spawn(unshim(cmd), {
+  const proc = Bun.spawn(scoped(unshim(cmd), `${logFile.split("/").pop()!.replace(/\.log$/, "")}-${Date.now()}`), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
@@ -509,7 +511,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
     return again;
   }
-  return out + (code ? `\n[exit ${code}] ${err.slice(-2000)}` : "");
+  return out + (code === 137 ? KILLED : "") + (code ? `\n[exit ${code}] ${err.slice(-2000)}` : "");
 }
 
 export function parseResult(out: string): Result {

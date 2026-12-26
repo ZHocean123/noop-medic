@@ -234,11 +234,48 @@ describe("login", () => {
     await app.press("id:user-menu");
     await app.waitFor("id:user-sheet");
     expect(app.shows("id:user-menu-avatar")).toBe(false);
-    // The segmented controls are UIKit's, which this headless host does not draw; the simulator shows them.
-    expect(app.shows("Appearance")).toBe(true);
-    expect(app.shows("Language")).toBe(true);
+    // The email stays out while private info is hidden, and there is nothing unread to mark.
+    expect(app.shows("****")).toBe(false);
+    expect(app.shows("id:mark-all-read")).toBe(false);
     await app.press("id:settings");
     await app.waitUntil(() => !app.shows("id:user-sheet"));
+  });
+  test("the iOS account sheet switches appearance in place and keeps the languages behind their row", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
+    await app.press("label:Menu");
+    await app.press("id:user-menu");
+    await app.waitFor("id:theme-dark");
+    await app.press("id:theme-dark");
+    expect(app.storage()["hub.theme"]).toBe("dark");
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(true);
+    // The title follows the appearance as it is switched, or it is white on the light sheet.
+    const dark = app.spanStyle("id:user-sheet >> text:Account").color;
+    await app.press("id:theme-light");
+    await app.waitUntil(() => app.spanStyle("id:user-sheet >> text:Account").color !== dark);
+    // Auto follows the system again: no appearance of its own is kept.
+    await app.press("id:theme-system");
+    expect(app.storage()["hub.theme"]).toBeUndefined();
+    expect(app.shows("id:menu-lang-zh")).toBe(false);
+    await app.press("id:menu-language");
+    await app.waitFor("id:menu-lang-zh");
+    expect(app.shows("id:settings")).toBe(false);
+    await app.press("id:menu-language-back");
+    await app.waitFor("id:settings");
+    await app.press("id:menu-language");
+    await app.press("id:menu-lang-zh");
+    expect(app.storage()["hub.lang"]).toBe("zh");
+    // Picking goes back to the menu, which shows the choice on its row.
+    await app.waitFor("id:settings");
+    expect(app.shows("id:menu-lang-zh")).toBe(false);
+    expect(app.shows("简体中文")).toBe(true);
+    // The sheet opens on the menu again, wherever it was closed.
+    await app.press("id:menu-language");
+    await app.waitFor("id:menu-lang-zh");
+    await app.back();
+    await app.waitUntil(() => !app.shows("id:user-sheet"));
+    await app.press("id:user-menu");
+    await app.waitFor("id:settings");
+    expect(app.shows("id:menu-lang-zh")).toBe(false);
   });
   test("the iOS account sheet opens memory and closes", async () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
@@ -336,14 +373,46 @@ describe("channel", () => {
     const before = onScreen();
     await app.type("id:composer", "顺带一句");
     await app.keyboard.press("mod+enter");
-    await app.wait(300);
-    expect(app.shows("id:send-status")).toBe(false); // the hold for Undo is not shown as "Sending…"
-    await app.waitUntil(() => posts.length === 1, { timeout: 10000 });
-    await app.waitFor("id:send-status >> text:Sent", { timeout: 8000 });
+    // it says so at once, as the bubble does, not after the hold for Undo and the hub's answer
+    await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
+    expect(posts.length).toBe(0);
     expect(app.shows("label:Back to bottom")).toBe(true); // still reading where it was
     expect(app.shows("text:/new messages/")).toBe(false); // the owner's own message is not news to them
     expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
     await app.waitUntil(() => !app.shows("id:send-status"), { timeout: 4000 });
+    // a second one, sent while the first one's status still shows, gets its own and that one goes away too
+    for (const text of ["再来一句", "还有一句"]) {
+      await app.type("id:composer", text);
+      await app.keyboard.press("mod+enter");
+      await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
+    }
+    await app.waitUntil(() => !app.shows("id:send-status"), { timeout: 4000 });
+    await app.waitUntil(() => posts.length === 3, { timeout: 10000 });
+  });
+  test("a message that could not be delivered says so while the reader is up in the history", async () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({ id: `lost-${i}`, ts: ts(10 + i / 100), from: "agent", kind: "notice", text: `Lost message ${i}` }));
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: { ...hub([], many), [`POST ${URL}/api/messages`]: { status: 500, body: {} } } });
+    await app.waitFor("Lost message 119");
+    await app.wait(300);
+    await app.scroll("id:timeline", -2500);
+    await app.waitFor("label:Back to bottom");
+    await app.type("id:composer", "发不出去的一句");
+    await app.keyboard.press("mod+enter");
+    await app.waitFor("id:send-status >> text:Failed to send", { timeout: 10000 });
+  });
+  for (const platform of ["ios", "macos"] as const) test(`a sent message is the last one at once, though the device's clock is behind the hub's (${platform})`, async () => {
+    const posts: { text: string }[] = [];
+    const ahead = Array.from({ length: 60 }, (_, i) => ({ id: `ahead-${i}`, ts: new Date(Date.now() + 90_000 - (60 - i) * 1000).toISOString(), from: "agent", kind: "notice", text: `Ahead message ${i}` }));
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 800, platform, network: hub(posts, ahead) });
+    await app.waitFor("Ahead message 59");
+    await app.wait(300);
+    for (const text of ["马上出现", "紧接着也出现"]) {
+      await app.type("id:composer", text);
+      if (platform === "ios") await app.press("label:Send");
+      else await app.keyboard.press("mod+enter");
+      await app.waitFor(`id:timeline >> text:${text}`, { timeout: 1000 });
+      expect(posts.length).toBe(0); // before the hub has it
+    }
   });
   test("the channel shows the newest 200 messages; older ones load on request", async () => {
     const many = Array.from({ length: 250 }, (_, i) => ({ id: `page-${i}`, ts: ts(i / 5), from: "agent", kind: "notice", text: `Paged message ${i}` }));
@@ -662,6 +731,10 @@ describe("channel", () => {
     await app.waitFor("id:task-composer");
     await app.paste("id:task-composer", { files: [here("assets/icon/icon.png")] });
     await app.waitFor("id:task-attachment");
+    await app.rightClick("id:task-attachment >> label:icon.png");
+    await app.waitFor("id:copy-image");
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:copy-image"));
     await app.paste("id:task-composer", { files: [here("src/state/hub.ts")] });
     await app.waitFor("id:task-attach-note");
     await app.type("id:task-composer", "看这张图");
@@ -1461,6 +1534,66 @@ describe("images", () => {
     await app.waitFor("id:image-viewer");
   });
 
+  test("the full-size viewer has the image's menu; closing the menu keeps the image open", async () => {
+    const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shots]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("text:1 / 2");
+    await app.rightClick("label:Close image >> nth=0");
+    await app.waitFor("id:copy-image");
+    expect(app.shows("id:save-image")).toBe(true);
+    expect(app.shows("id:zoom-image")).toBe(false); // it is open already
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:copy-image"));
+    expect(app.shows("id:image-viewer")).toBe(true);
+  });
+
+  test("where there is no save dialog an image opens in the browser; Android, whose clipboard has no images, offers no copy", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const secure = URL.replace("http:", "https:");
+    const network = Object.fromEntries(Object.entries(hub([], [shot])).map(([route, reply]) => [route.replace(URL, secure), reply]));
+    for (const platform of ["ios", "android"] as const) {
+      const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.url": secure }, width: 390, height: 844, platform, network });
+      await app.waitFor("label:View full size");
+      await app.longPress("label:View full size");
+      await app.waitFor("id:open-image");
+      expect(app.shows("id:save-image")).toBe(false);
+      expect(app.shows("id:copy-image")).toBe(platform === "ios");
+      expect(app.shows("id:zoom-image")).toBe(true);
+      await app.press("id:open-image");
+      await app.waitUntil(() => app.openedUrls().length === 1);
+      expect(app.openedUrls()[0]).toBe(`${secure}/media/1-a.png?token=tok`);
+    }
+  });
+
+  test("an image nothing can be done with has no menu: over http on Android its full-size view stays bare", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "android", network: hub([], [shot]) });
+    await app.waitFor("label:View full size");
+    // the thumbnail still opens it full size, and offers no browser for an address the app may not open
+    await app.longPress("label:View full size");
+    await app.waitFor("id:zoom-image");
+    expect(app.shows("id:open-image")).toBe(false);
+    await app.press("id:zoom-image");
+    await app.waitFor("label:Close image");
+    await app.longPress("label:Close image");
+    expect(app.count("role:menu")).toBe(0);
+    expect(app.shows("id:image-viewer")).toBe(true);
+  });
+
+  test("an image that cannot be copied or saved says so", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]), [`GET ${URL}/media/1-a.png?*`]: { status: 404 } } });
+    for (const [row, title] of [["id:copy-image", "Couldn’t copy the image"], ["id:save-image", "Couldn’t save the image"]]) {
+      await app.waitFor("label:View full size");
+      await app.rightClick("label:View full size");
+      await app.waitFor(row);
+      await app.press(row);
+      await app.waitUntil(() => app.dialogs().some((d) => d.title === title));
+    }
+  });
+
   test("on a phone the zoomed images page by swipe, without side arrows", async () => {
     const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
     const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shots]) } });
@@ -1509,6 +1642,47 @@ describe("images", () => {
     console.log("viewer", JSON.stringify(v), "root", JSON.stringify(root));
     // equal margins left and right: the viewer is not pushed to one side
     expect(Math.abs(v.x - root.x - (root.x + root.width - v.x - v.width))).toBeLessThan(1);
+  });
+
+  test("Escape closes the full-size viewer, not the task page under it; an open image menu closes first", async () => {
+    const shot = { id: "r9", ts: ts(9), from: "dev@linux-box", kind: "notice", ref: "T-0005", thread: true, text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", {
+      ...desk,
+      network: {
+        ...hub([], [{ id: "e1", ts: ts(1), from: "dev@linux-box", kind: "notice", text: "见 T-0005" }, shot]),
+        [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "调研", agent: "dev", state: "done", created: ts(1), request: "调研", runs: [] } },
+      },
+    });
+    await app.press("id:task-chip-T-0005 >> nth=0");
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-viewer");
+    await app.rightClick("label:Close image");
+    await app.waitFor("id:copy-image");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:copy-image", { state: "gone" });
+    expect(app.shows("id:image-viewer")).toBe(true);
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+    expect(app.shows("id:task-composer")).toBe(true);
+    // the next one leaves the page as before
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:task-composer"));
+  });
+
+  test("Escape closes the full-size viewer before it cancels a pending reply", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
+    await app.waitFor("id:opt-D-0001-B");
+    await app.keyboard.press("r");
+    await app.waitFor("id:reply-chip");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-viewer");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+    expect(app.shows("id:reply-chip")).toBe(true);
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:reply-chip", { state: "gone" });
   });
 
   test("a video is a still with a play badge that plays full size in the viewer, paged with its message's images", async () => {
@@ -1608,6 +1782,53 @@ describe("images", () => {
     await app.waitFor("id:doc-reopen");
     await app.press("id:doc-reopen");
     await app.waitFor("id:reports");
+  });
+
+  test("a table too wide for a report's text reaches past it as far as it needs, others keep the text's width", async () => {
+    const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
+    // a first column named for the table, then `n` narrow ones
+    const table = (name: string, n: number, last = "ms") => [
+      row([name, ...Array.from({ length: n }, () => "Search ms")]), row(Array.from({ length: n + 1 }, () => "---")), row(["GPUI", ...Array.from({ length: n - 1 }, () => "12.4"), last]),
+    ].join("\n");
+    const prose = "A long note that wraps in its own cell and never asks for more room. ".repeat(6);
+    const body = `# Benchmarks\n\nIntro\n\n${table("small", 1)}\n\n${table("note", 1, prose)}\n\n${table("wide", 7, "end")}\n\n${table("wider", 8)}\n\n${table("widest", 20)}\n\n- Item\n\n${table("nested", 20).replace(/^/gm, "  ")}\n\n<details>\n<summary>More</summary>\n\nOpened\n\n</details>`;
+    const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "报告", attachments: ["/media/1762650000000-bench.md"] };
+    const app = await open("./App.tsx", { ...desk, width: 1500, network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body } } });
+    await app.waitFor("id:doc-attachment");
+    await app.press("id:sidebar-reports");
+    await app.waitUntil(() => app.shows("text:Benchmarks"));
+    const text = app.layout("text:Intro")!.x;
+    const cell = 13; // a cell's padding and the table's border
+    const left = (name: string) => Math.round(app.layout(`text:${name}`)!.x - cell - text);
+    await app.waitUntil(() => left("widest") < 0);
+    // starts at the text's edge while the room on the right is enough
+    expect(left("small")).toBe(0);
+    expect(left("note")).toBe(0);
+    expect(left("wide")).toBe(0);
+    // more columns than that take the room on the left too, up to its most
+    expect(left("wider")).toBeLessThan(0);
+    expect(left("wider")).toBeGreaterThan(-200);
+    expect(left("widest")).toBe(-200);
+    // the note wraps inside the text's 704 points; the wide table's last column shows past them
+    const note = app.layout("text:/never asks for more room/")!;
+    expect(Math.round(note.x + note.width + cell - text)).toBe(704);
+    expect(app.layout("text:end")!.x - text).toBeGreaterThan(704);
+    // a table in a list stays in it
+    expect(left("nested")).toBe(Math.round(app.layout("text:Item")!.x - text));
+    // a narrower window takes the room back, and an opened disclosure stays open through it
+    await app.press("text:/More/");
+    await app.waitFor("text:Opened");
+    await app.setViewport(1060, 900);
+    await app.waitUntil(() => Math.round(app.layout("text:widest")!.x - cell - app.layout("text:Intro")!.x) === 0);
+    expect(app.shows("text:Opened")).toBe(true);
+    // the dialog's 880 points leave 60 a side
+    await app.setViewport(1500, 900);
+    await app.press("label:Channel");
+    await app.press("id:doc-attachment");
+    await app.waitFor("id:doc-dialog");
+    await app.waitUntil(() => app.shows("text:Intro"));
+    expect(Math.round(app.layout("text:widest")!.x - cell - app.layout("text:Intro")!.x)).toBe(-60);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/reports-wide-table.png`);
   });
 
   test("the Reports page says so when there are none", async () => {
@@ -1741,6 +1962,15 @@ describe("images", () => {
     await app.waitFor("text:2 / 2");
     await app.press("label:Close image >> nth=0");
     await app.waitUntil(() => !app.shows("text:2 / 2"));
+    // its menu: not sent yet, so there is a copy and a save but no address to open
+    await app.rightClick("label:View icon.png >> nth=0");
+    await app.waitFor("id:copy-image");
+    expect(app.shows("id:save-image")).toBe(true);
+    expect(app.shows("id:open-image")).toBe(false);
+    await app.press("id:zoom-image");
+    await app.waitFor("text:1 / 2");
+    await app.press("label:Close image >> nth=0");
+    await app.waitUntil(() => !app.shows("text:1 / 2"));
     // the close button still removes the attachment
     await app.press("label:Remove icon.png >> nth=1");
     expect(app.count("id:attachment")).toBe(1);
@@ -1808,6 +2038,28 @@ describe("images", () => {
     expect(posts[0].attachments?.length).toBe(1);
   });
 
+  test("images sent without words do not move when the hub has them and the recall button goes away", async () => {
+    const posts: { text: string; attachments?: string[] }[] = [];
+    const above = { id: "above", ts: ts(1), from: "agent", kind: "notice", text: "上面的一句" };
+    const network = { ...withUploads(posts, []), [`GET ${URL}/api/feed`]: { body: { events: [above] } }, [`POST ${URL}/api/messages`]: (r: { body?: string | null }) => {
+      const m = JSON.parse(r.body!);
+      posts.push(m);
+      return { body: { id: "sent-1", ts: new Date().toISOString(), from: "owner", kind: "owner", text: m.text, client_id: m.client_id, attachments: m.attachments } };
+    } };
+    const app = await open("./App.tsx", { ...desk, network });
+    await app.waitFor("text:上面的一句");
+    await app.paste("id:composer", { files: [here("assets/icon/icon.png")] });
+    await app.waitFor("id:attachment");
+    await app.submit("id:composer");
+    await app.waitFor("id:recall-send");
+    const gap = () => app.layout("id:owner-images")!.y - app.layout("text:上面的一句")!.y;
+    await app.wait(400); // the bubble has settled
+    const held = gap();
+    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.waitUntil(() => !app.shows("id:recall-send"));
+    expect(gap()).toBe(held);
+  });
+
   test("in a channel a pasted image sends there without leaving the reading place", async () => {
     const chans = [{ slug: "nsh-i18n", name: "NSH i18n", goal: "NSH 多语言", status: "active", created: ts(-900), last_activity: ts(60), stale: false, count: 0, refs: [], items: [] }];
     const talk = Array.from({ length: 60 }, (_, i) => ({ id: `c${i}`, ts: ts(i), from: "lead@primary", kind: "notice", text: `Channel line ${i}\n${"Some longer content. ".repeat(6)}`, channel: "nsh-i18n" }));
@@ -1823,8 +2075,7 @@ describe("images", () => {
     await app.waitFor("id:attachment");
     await app.type("id:composer", "see this");
     await app.submit("id:composer");
-    // the hold for Undo is not shown; the status appears once the hub has the message
-    await app.waitFor("id:send-status >> text:Sent", { timeout: 8000 });
+    await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
     expect(app.shows("text:/Channel line 59/")).toBe(false);
     await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
     expect(posts[0]).toMatchObject({ text: "see this", channel: "nsh-i18n", attachments: ["/media/shot-1.png"] });
@@ -1911,6 +2162,23 @@ describe("keyboard", () => {
     await app.waitFor("id:recall-send");
     await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
     await app.waitUntil(() => !app.shows("id:recall-send"));
+  });
+
+  for (const platform of ["ios", "macos"] as const) test(`nothing moves when the hub has the message and the recall button goes away (${platform})`, async () => {
+    const posts: { text: string }[] = [];
+    const above = { id: "above", ts: ts(1), from: "agent", kind: "notice", text: "上面的一句" };
+    const app = await open("./App.tsx", { ...desk, platform, network: hub(posts, [above]) });
+    await app.waitFor("text:上面的一句");
+    await app.type("id:composer", "看一下");
+    if (platform === "ios") await app.press("label:Send");
+    else await app.submit("id:composer");
+    await app.waitFor("id:recall-send");
+    const gap = () => app.layout("text:看一下")!.y - app.layout("text:上面的一句")!.y;
+    await app.wait(400); // the bubble has settled
+    const held = gap();
+    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.waitUntil(() => !app.shows("id:recall-send"));
+    expect(gap()).toBe(held);
   });
 
   test("a delivered message shows a check that goes away on its own", async () => {
@@ -2262,6 +2530,34 @@ describe("notifications", () => {
     });
   });
 
+  test("a withdrawn card stops offering its options and shows why, in the chat and on its task's page", async () => {
+    const said = [
+      { id: "e31", ts: ts(31), from: "dev@linux-box", kind: "decision", ref: "D-0702", text: "App #12 怎么合并？", options: ["A: 合并 https://github.com/acme/app/pull/12", "B: 先不合并"] },
+      { id: "e32", ts: ts(32), from: "hub@linux-box", kind: "system", ref: "D-0702", text: "已撤回 D-0702，不用再回答：https://github.com/acme/app/pull/12 已关闭", withdrawn: "https://github.com/acme/app/pull/12 已关闭" },
+      { id: "e33", ts: ts(33), from: "dev@linux-box", kind: "notice", ref: "T-0005", text: "关闭了重复的 PR" },
+    ];
+    const old = [
+      { id: "o2", ts: ts(2), from: "dev@linux-box", kind: "decision", ref: "D-0701", text: "旧卡还合并吗？", options: ["A: 合并", "B: 等"] },
+      { id: "o3", ts: ts(3), from: "hub@linux-box", kind: "system", ref: "D-0701", text: "已撤回 D-0701，不用再回答：已被替代", withdrawn: "已被替代" },
+    ];
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([], said),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "t", agent: "dev", state: "done", decisions: ["D-0701", "D-0702"], events: old } },
+    }, width: 1200, height: 800, platform: "macos" });
+    await app.waitFor("id:withdrawn-D-0702");
+    expect(app.shows("id:withdrawn-reason-D-0702")).toBe(true);
+    expect(app.shows("id:replied-D-0702")).toBe(false);
+    expect(app.shows("id:other-D-0702")).toBe(false);
+    expect(app.shows("id:ignore-D-0702")).toBe(false);
+    expect(app.shows("id:other-D-0001")).toBe(true); // the open card is untouched
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/withdrawn-chat.png`);
+    await app.press("text:T-0005 >> nth=0");
+    await app.waitFor("id:withdrawn-D-0701"); // only the task's older messages carry this one
+    expect(app.shows("id:withdrawn-D-0702")).toBe(true);
+    expect(app.shows("text:D-0701 · Withdrawn")).toBe(true);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/withdrawn-task.png`);
+  });
+
   test("mark a message unread, the channel's unread count, and mark all as read", async () => {
     const app = await open("./App.tsx", {
       storage: { ...STORAGE, "hub.lastSeen": events[0].ts, "hub.notifyAsked": "1" },
@@ -2535,7 +2831,7 @@ describe("phones", () => {
       // The index lists sections only; their rows live on the pages they push.
       expect(app.shows("id:phone-settings >> text:Sign out")).toBe(false);
       expect(app.shows("id:member-reporter")).toBe(false);
-      // iOS has the system's segmented control for the appearance (NSH's SegmentedControl); Android has no such section.
+      // iOS has the appearance as segments; Android has no such section.
       expect(app.shows(`id:phone-settings >> text:${platform === "ios" ? "Appearance & language" : "Language"}`)).toBe(true);
       // Members: a page of members, each pushing its own page with models and autonomy as radio rows.
       await app.press("id:settings-section-members");
@@ -3109,6 +3405,24 @@ describe("commands", () => {
     expect(app.count("id:account-status-old-cooldown")).toBe(0);
   });
 
+  test("Escape in a settings dialog's field closes the dialog, not the page", async () => {
+    for (const platform of ["macos", "windows", "linux"] as const) {
+      const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform, network: {
+        ...server([], [], { n: 0 }),
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }] } }),
+      } });
+      await app.press("id:user-menu");
+      await app.press("id:settings");
+      await app.press("id:settings-tab-claude");
+      await app.press("id:account-huacnlee_apply");
+      await app.waitFor("id:account-label");
+      await app.type("id:account-label", "x");
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => app.count("id:account-label") === 0);
+      expect(app.count("id:account-huacnlee_apply")).toBe(1);
+    }
+  });
+
   test("settings renames a Claude account and sets its priority", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];
@@ -3317,6 +3631,67 @@ describe("commands", () => {
     await app.waitUntil(() => puts.length === 5);
     expect(puts[4].discord.guilds[0].channels).toEqual([FORUM]);
   });
+
+  for (const [layout, size] of [["wide", { width: 1200, height: 800, platform: "macos" }], ["phone", { width: 390, height: 844, platform: "ios" }]] as const) {
+    test(`${layout}: settings pick the agent order of Slack and Discord separately, apart from the lead's own`, async () => {
+      const puts: any[] = [];
+      const current: any = { slack: {}, discord: {} };
+      const base = { received: 4, replied: 1, waiting: 0 };
+      // an older primary reports no `cli`: the row stays hidden there
+      let known: object = { cli: [] };
+      const view = () => ({ current, options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: [] }, effective: {
+        agents: [{ id: "lead", clis: ["claude"], autonomy: "assisted" }], autonomy: "assisted", routines: [], max_parallel: 2,
+        slack: { ...base, state: "connected", team: "Acme", user: "you", rules: { enabled: true, channels: [], daily_limit: 10, signature: "", ...known }, manifest: {} },
+        discord: { ...base, state: "connected", bot: "acme-bot", app: "123", permissions: "1", guilds: [], rules: { enabled: true, guilds: [], daily_limit: 20, signature: "", keywords: [], ...known } },
+      } });
+      const network = {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view() }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => {
+          const p = JSON.parse(r.body!); puts.push(p);
+          for (const k of ["slack", "discord"]) current[k] = { ...current[k], ...p[k] };
+          return { body: view() };
+        },
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+      };
+      const start = async (id: string) => {
+        const app = await open("./App.tsx", { storage: STORAGE, ...size, network });
+        if (layout === "wide") { await app.press("id:user-menu"); await app.press("id:settings"); await app.press(`id:settings-tab-${id}`); }
+        else { await app.press("id:settings-top"); await app.press(`id:settings-section-${id}`); }
+        await app.waitFor(`id:${id}-status`);
+        return app;
+      };
+      for (const id of ["slack", "discord"]) {
+        const app = await start(id);
+        await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
+        await app.press(`id:${id}-agent-menu`);
+        await app.waitFor(`id:${id}-agent-default >> text:Now Claude only, set in Members`);
+        await app.waitFor(`id:${id}-agent-codex >> text:Only Codex`);
+        await app.waitFor(`id:${id}-agent-codex,claude >> text:Codex first, then Claude on failure or when out of quota`);
+        await app.press(`id:${id}-agent-codex,claude`);
+        await app.waitFor(`id:${id}-agent-menu >> text:Codex → Claude`);
+        // the closing menu still covers its button
+        await app.waitUntil(() => !app.shows(`id:${id}-agent-default`));
+        expect(puts.pop()).toEqual({ [id]: { cli: ["codex", "claude"] } });
+        // the other one keeps its own
+        expect(current[id === "slack" ? "discord" : "slack"].cli).toEqual(id === "slack" ? undefined : []);
+        await app.press(`id:${id}-agent-menu`);
+        await app.press(`id:${id}-agent-default`);
+        await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
+        expect(puts.pop()).toEqual({ [id]: { cli: [] } });
+      }
+      // before the setting existed, a primary with `cli` in settings.json reported (and had saved) one name
+      for (const old of [{}, { cli: "codex" }, { cli: "auto" }]) {
+        known = old;
+        for (const id of ["slack", "discord"]) {
+          current[id] = { ...old };
+          const app = await start(id);
+          expect(app.count(`id:${id}-agent`)).toBe(0);
+          expect(app.count("text:not a function")).toBe(0);
+        }
+      }
+    });
+  }
 
   for (const platform of ["ios", "android"] as const) {
     test(`${platform}: the phone settings open Discord, with its state on the index`, async () => {

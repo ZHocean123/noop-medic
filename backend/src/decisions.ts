@@ -4,9 +4,10 @@ import {
   type Cfg, L, P, agentName, journal, list, newTask, nextId, now, precedents, readPolicies, readMemory, readDoc, readTail, today, writeDoc,
 } from "./core";
 import { notify } from "./notify";
+import { pendingInbound } from "./server";
 import { ask, codexSkillNames, unmentionSkills, type Result } from "./runner";
 import { judgeMayDecide, retireParkedCopy } from "./autonomy";
-import { isMergeCard, mergeHeadline } from "./waits";
+import { isMergeCard, mergeHeadline, mergesPr } from "./waits";
 
 /** A refreshed next-steps menu replaces the older unanswered one: the old card no longer says what the fleet
  *  would ask today (D-0014 and D-0015, same items three hours apart, both waited overnight). Close it by the system
@@ -301,6 +302,76 @@ export function ignoreDecision(id: string, by: string): boolean {
   return true;
 }
 
+/** Why an agent may not withdraw this card, or null when it may. Only a plain question an agent asked can be taken back:
+ *  a reply card speaks for the owner, a menu is always the owner's call, and a stall card covers other agents' tasks. */
+export function withdrawRefusal(id: string, reason: string): string | null {
+  if (!/^D-[A-Z]?\d+$/.test(id)) return `${id || "(no id)"} is not a decision card`;
+  if (!reason.trim()) return "give a one-line reason: the owner and the task that asked both read it";
+  const open = P("decisions", "open", `${id}.md`), closed = P("decisions", "closed", `${id}.md`);
+  if (!existsSync(open)) {
+    if (!existsSync(closed)) return `no such decision: ${id}`;
+    const { answer, answered_by, withdrawn } = readDoc(closed).meta;
+    return withdrawn ? `${id} was already withdrawn` : `${id} was already answered by ${answered_by}: ${answer}; follow that answer`;
+  }
+  if (pendingInbound().some((r) => r.id === id)) return `the owner's answer to ${id} just came in; the task gets it within a minute`;
+  const { meta } = readDoc(open);
+  if (isReplyCard(meta)) return `${id} is a Slack/Discord reply card: only the owner closes it`;
+  if (meta.kind === "menu") return `${id} is a next-steps menu: only the owner closes it`;
+  if (meta.supervisor_cause) return `${id} is a stall card for several tasks: only the owner closes it`;
+  return null;
+}
+
+/** Take back a card nobody needs to answer any more (its PR was merged, closed or replaced): D-H0165 stayed open after its
+ *  PR was closed as a duplicate, and the owner answered it with "why was it closed?". Not an answer: closed by the system
+ *  (no lesson, no score, never a precedent), and the task wakes with the reason but without `gate_override`, so nothing
+ *  the card asked about is approved. Returns why it was refused, or null once withdrawn. */
+export function withdrawDecision(id: string, reason: string, by: string): string | null {
+  const no = withdrawRefusal(id, reason);
+  if (no) return no;
+  const why = reason.replace(/\s+/g, " ").trim();
+  const src = P("decisions", "open", `${id}.md`);
+  const { meta, body } = readDoc(src);
+  writeDoc(P("decisions", "closed", `${id}.md`), { ...meta, answer: `withdrawn: ${why}`, answered_by: "system", answered: now(), withdrawn: "yes", withdrawn_by: by },
+    `${body}\n## Withdrawn (${by})\n${why}\nThe owner did not answer this card.\n`);
+  unlinkSync(src);
+  for (const task of cardTasks(meta)) {
+    const t = P("tasks", "blocked", `${task}.md`);
+    if (!existsSync(t)) continue;
+    const { meta: tm, body: tb } = readDoc(t);
+    writeDoc(P("tasks", "inbox", `${task}.md`), { ...tm, claimed_by: undefined, status: undefined, resumes: id, gate_override: undefined },
+      `${tb}\n\n## Decision ${id} withdrawn (${by})\nQ: ${meta.question}\nWithdrawn before the owner answered: **${why}**\n` +
+      `This is not an answer and approves nothing: a gated step (merge, release, external message) stays undone. Check the current state first. ` +
+      `Return done if nothing is left to do; ask a new card only for something that still needs the owner.\n`);
+    unlinkSync(t);
+  }
+  return null;
+}
+
+/** Withdrawn, and neither answered by the owner nor put back by another host's copy since. */
+export const isWithdrawn = (id: string) => {
+  const closed = P("decisions", "closed", `${id}.md`);
+  return !existsSync(P("decisions", "open", `${id}.md`)) && existsSync(closed) && !!readDoc(closed).meta.withdrawn;
+};
+
+/** Send a withdrawal to the hub. `commit` fails on a lost race (the pull inside it took the other version) or an unreachable
+ *  hub. Returns why the card is not withdrawn after all, or null. */
+export async function commitWithdrawal(id: string, reason: string, by: string, commit: () => Promise<boolean>): Promise<string | null> {
+  for (let tries = 0; !(await commit()); tries++) {
+    const closed = P("decisions", "closed", `${id}.md`);
+    const meta = existsSync(closed) ? readDoc(closed).meta : undefined;
+    if (!meta?.withdrawn) return `${id} was answered meanwhile (${meta?.answer ?? "see the card"}); follow that answer`;
+    if (isWithdrawn(id)) return null; // unreachable: this machine's daemon sends it with its next commit
+    // the other side only touched the card (the stamp of the judge or the notice) and brought it back: withdraw that copy too
+    const no = tries < 3 ? withdrawDecision(id, reason, by) : `${id} keeps changing; try again in a minute`;
+    if (no) return no;
+  }
+  return null;
+}
+
+/** The line in the chat that closes the card there (`withdrawn`: the apps stop offering its options). No push: there is nothing to do. */
+export const tellWithdrawn = (id: string, reason: string, cfg: Cfg) =>
+  notify(L(`Withdrew ${id}, no answer needed: ${reason}`, `已撤回 ${id}，不用再回答：${reason}`), cfg, { kind: "system", ref: id, quiet: true, withdrawn: reason });
+
 /** Owner corrected an answer they just gave: update the closed card and put the task back in the queue with the correction on top. */
 export function amendDecision(id: string, text: string, by: string): string | null {
   const d = P("decisions", "closed", `${id}.md`);
@@ -313,7 +384,7 @@ export function amendDecision(id: string, text: string, by: string): string | nu
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
     const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") writeDoc(t, meta, body + note);
+    if (dir === "active") writeDoc(t, { ...meta, gate_override: undefined }, body + note);
     else {
       writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
       if (dir !== "inbox") unlinkSync(t);
@@ -348,6 +419,7 @@ export function sendBack(id: string, reason: string) {
 export async function routeDecision(id: string, cfg: Cfg, host: string) {
   let v = await judge(id, cfg);
   const f = P("decisions", "open", `${id}.md`);
+  if (!existsSync(f)) return; // withdrawn while the judge read it
   let { meta, body } = readDoc(f);
   // Every judge run is recorded (hold included) so closeDecision can score it against the owner's answer.
   if (meta.kind !== "menu" && cfg.judge?.enabled !== false) {
@@ -358,7 +430,8 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
     journal(host, `👤 shadow-judge on ${id}: would ${v.verdict} "${v.answer ?? v.reason}"`);
     v = { verdict: "hold", reason: L(`Onboarding period, the judge thinks: ${v.verdict === "decided" ? v.answer : "send back: " + v.reason}`, `学习期，judge 认为：${v.verdict === "decided" ? v.answer : "应退回: " + v.reason}`) };
   }
-  if (v && v.verdict !== "hold" && isMergeCard(meta)) { // the judge's answer cannot click merge: hold for the owner
+  const merges = v?.verdict === "decided" && mergesPr(`${v.answer}\n${chosenOptions(meta.options, v.answer ?? "")}`);
+  if (v && v.verdict !== "hold" && (merges || isMergeCard(meta))) { // the judge's answer cannot click merge: hold for the owner
     journal(host, L(`👤 ${id} is a merge card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是合并卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
     v = { verdict: "hold", reason: "merge card" };
   }
@@ -397,7 +470,8 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
   const ids = await notify(text, cfg, { kind: menu ? "menu" : "decision", ref: id, options: opts,
     attachments: (meta.attachments ?? "").split(" | ").filter(Boolean), from: `${agentName(meta.agent)}@${meta.host}`,
     ...(menu ? {} : { brief: { tag: "decide" as const } }) });
-  writeDoc(P("decisions", "open", `${id}.md`), { ...meta, held: now(), notified: ids.join(",") }, body);
+  if (!existsSync(f)) return; // answered or withdrawn while the notice went out: do not bring the card back
+  writeDoc(f, { ...meta, held: now(), notified: ids.join(",") }, body);
   journal(host, `📨 ${id} held for owner: ${meta.question}`);
 }
 

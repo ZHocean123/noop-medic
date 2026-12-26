@@ -18,7 +18,7 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST, watchCli } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST, watchClis } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -41,6 +41,8 @@ export type Event = {
   channel?: string;
   /** In the owner's Briefing (backend/src/briefing.ts): why this conclusion is worth reading. */
   brief?: Brief;
+  /** Why the card `ref` was withdrawn: nothing is left to answer. */
+  withdrawn?: string;
 };
 
 export const MEDIA = join(DATA, "..", "media");
@@ -331,7 +333,7 @@ function slackRules(v: any, full = false) {
   // empty = Noop's own signature (backend/src/slack.ts `signature`); the old default mark reads as empty
   if (typeof v?.signature === "string") o.signature = v.signature === OLD_MARK ? "" : v.signature.slice(0, 120);
   else if (full) o.signature = "";
-  if (v?.cli !== undefined) o.cli = watchCli(v.cli);
+  if (v?.cli !== undefined || full) o.cli = watchClis(v?.cli);
   return o;
 }
 

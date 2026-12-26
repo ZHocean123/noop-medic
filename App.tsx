@@ -43,14 +43,11 @@ import { Speech } from "nsh-extra";
 import fs from "fs/promises";
 import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
-import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewCustomNode, type TextViewInline } from "nsh/base";
-// MenuButton and SegmentedControl through the namespaces: runtimes before NSH's native iOS controls (longbridge/nsh#1736)
-// lack these exports, and a missing named import would fail to link. Without them iOS keeps the drawn menu and choices.
+import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
+// MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
+// a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
-import * as nshMobile from "nsh/mobile";
-import { isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
-// pickSavePath through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
-import * as nshDesktop from "nsh/desktop";
+import { FileDialog, isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
 import { checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, restartToPackage, runningPackage } from "nsh/updater";
 // shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshUpdater from "nsh/updater";
@@ -61,16 +58,14 @@ import { useNsMetry, useScreenTracking } from "nsmetry";
 /** One row of the system menu `MenuButton` shows: an action, a submenu (`items`) or an inline group (`inline`). */
 type MenuButtonItem = { id: string; label: string; icon?: string; disabled?: boolean; checked?: boolean; inline?: boolean; items?: MenuButtonItem[] };
 type MenuButtonProps = { testID?: string; accessibilityLabel?: string; title?: string; items: MenuButtonItem[]; onSelect: (event: { id: string }) => void; style?: ViewStyle; children?: JSX.Element };
-type SegmentedControlProps = { testID?: string; items: { title: string }[]; selectedIndex: number; onChange: (event: { index: number }) => void };
 const MenuButton = (nshBase as { MenuButton?: (props: MenuButtonProps) => JSX.Element }).MenuButton;
-const SegmentedControl = (nshMobile as { SegmentedControl?: (props: SegmentedControlProps) => JSX.Element }).SegmentedControl;
 import { createSettingsToast, SettingsToast } from "./src/settings/settings-toast";
 import { agentDisplayName, avatarOf } from "./src/state/avatars";
 import { badgeCount } from "./src/state/badge";
 import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./src/state/files";
 import logoDark from "./assets/logo/logo-dark.png";
 import logoLight from "./assets/logo/logo-light.png";
-import { parseHubMarkdown } from "./src/state/markdown";
+import { parseHubMarkdown, wideTables } from "./src/state/markdown";
 import { messageTags, taskTagId } from "./src/state/message-tags";
 import { type Channel, channelDigest, sortChannels } from "./src/state/channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./src/state/read";
@@ -147,6 +142,7 @@ import {
 import {
   answeredIds,
   answerOf,
+  withdrawalOf,
   choiceLabel,
   choicesOf,
   dayLabel,
@@ -231,6 +227,7 @@ import {
   type UpdateLine,
   isQueued,
   taskConversation,
+  sentAt,
   type TaskInfo,
 } from "./src/state/hub";
 import { notificationFor, type NotifyRules } from "./src/state/notify";
@@ -536,9 +533,22 @@ function setTheme(pref: ThemePref) {
 function toggleTheme() {
   setTheme(colorScheme() === "dark" ? "light" : "dark");
 }
-/** The three appearances, for the iOS segmented controls (Auto first, as the system's own). */
+/** The three appearances, for the segmented controls (Auto first, as the system's own). */
 const THEME_PREFS: ThemePref[] = ["system", "light", "dark"];
 const themeTitle = (pref: ThemePref) => pref === "system" ? L("Auto", "自动") : pref === "light" ? L("Light", "浅色") : L("Dark", "深色");
+/** The appearance as segments: Auto, Light, Dark. `glass`: on the account sheet. */
+function AppearanceSegments(props: { glass?: boolean; testID: string }) {
+  return (
+    <Segmented
+      fill
+      glass={props.glass}
+      accessibilityLabel={L("Appearance", "外观")}
+      options={THEME_PREFS.map((t) => ({ value: t, label: themeTitle(t), testID: `${props.testID}-${t}` }))}
+      value={themePref()}
+      onChange={setTheme}
+    />
+  );
+}
 
 // ---------------------------------------------------------------- small pieces (the gallery's idioms)
 
@@ -780,8 +790,8 @@ function Custom(props: { node: TextViewCustomNode; small: boolean }) {
   );
 }
 
-/** Selectable message Markdown. */
-function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean }) {
+/** Selectable message Markdown. `classes`: of its parts (`wideTables`). */
+function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
   const small = !!(props.muted || props.quiet);
   const k = () => props.scale ?? 1;
   const fontSize = () => (props.quiet ? 13 : props.muted ? size.small : size.text) * k();
@@ -796,6 +806,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
       <TextView
         document={doc()}
         selectable
+        classes={props.classes}
         onLinkPress={({ url }) => {
           const task = taskTagId(url);
           if (task) taskLink(task);
@@ -813,38 +824,75 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
   );
 }
 
+/** Says that copying or saving an image failed: the menu it was asked from has closed, so nothing else would show it. */
+const imageFailed = (title: string) => void showAlert({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
+
 /** Puts an image (by URL) on the system clipboard as an image, not as its link. */
 async function copyImage(src: string): Promise<void> {
   try {
     const r = await fetch(src);
-    if (!r.ok) return;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const bytes = new Uint8Array(await r.arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const type = r.headers.get("content-type")?.split(";")[0] || "image/png";
     await Clipboard.writeImage(`data:${type};base64,${btoa(bin)}`);
   } catch {
-    // nothing to show: the menu has closed and the clipboard keeps what it had
+    imageFailed(L("Couldn’t copy the image", "图片复制失败"));
   }
 }
 
 /**
- * Saves an image (by URL) where the user picks in the system's save dialog. Runtimes without `pickSavePath` (and the
- * web) open the image's link instead, which the browser or the default app downloads.
+ * Saves an image (by URL) where the user picks in the system's save dialog. When the dialog or the write fails, it opens
+ * the image's link instead, which the browser or the default app downloads.
  */
 async function saveImage(src: string, name: string): Promise<void> {
-  const pick = (nshDesktop as { pickSavePath?: (o: { fileName?: string }) => Promise<string | null> }).pickSavePath;
   try {
-    if (!pick) return void (await openUrl(src));
-    const path = await pick({ fileName: name });
+    let fileName = name;
+    // a message just sent still shows its `blob:` previews, whose URLs carry no file name
+    if (!/\.\w+$/.test(name)) {
+      const type = (await fetch(src)).headers.get("content-type")?.match(/^image\/(\w+)/)?.[1] ?? "png";
+      fileName = `image.${type === "jpeg" ? "jpg" : type}`;
+    }
+    const path = await FileDialog.saveFile({ fileName });
     if (!path) return;
     const r = await fetch(src);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     await fs.writeFile(path, new Uint8Array(await r.arrayBuffer()));
   } catch {
-    // the dialog failed or the file could not be written: hand the link to the system, which downloads it
-    await openUrl(src).catch(() => {});
+    const opened = await openUrl(src).then((o) => o.opened, () => false);
+    if (!opened) imageFailed(L("Couldn’t save the image", "图片保存失败"));
   }
+}
+
+/**
+ * The menu of an image (`children`) about its pixels, wherever the app shows one: a message's thumbnail, the full-size
+ * viewer, a thumbnail in the composer. A right click, or a long press on touch: copy the image itself (Android's
+ * clipboard holds text only), save it (desktops, which have a save dialog), else open it in the browser, which can
+ * save it (`https:` only, the one web scheme nsh.json lets the app open; an image not sent yet is a `blob:`). `onZoom`
+ * adds the row that opens the viewer. With no row to show there is no menu.
+ */
+function ImageMenu(props: { src: string; name: string; onZoom?: () => void; children: JSX.Element }) {
+  const copies = platform.os !== "android";
+  const opens = () => !desktopChrome && /^https:/i.test(props.src);
+  return (
+    <ContextMenu disabled={!copies && !opens() && !props.onZoom} margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} trigger={props.children}>
+      <MenuPanel>
+        <If when={copies}>
+          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(props.src)} />
+        </If>
+        <If when={desktopChrome}>
+          <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(props.src, props.name)} />
+        </If>
+        <If when={opens()}>
+          <MenuRow testID="open-image" icon="globe" label={L("Open in browser", "在浏览器中打开")} onSelect={() => void openUrl(props.src).catch(() => {})} />
+        </If>
+        <If when={props.onZoom}>
+          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => props.onZoom?.()} />
+        </If>
+      </MenuPanel>
+    </ContextMenu>
+  );
 }
 
 function Media(props: { hub: Hub; path: string; /** Every attachment of its message, to page through when zoomed. */ siblings?: string[] }) {
@@ -908,29 +956,16 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
         </View>
       }
     >
-      {/* right-click (long press on touch): copy the image itself, save it (desktops), or open the full-size viewer */}
-      <ContextMenu
-        margin={8}
-        popupStyle={menuBox()} popupStartingStyle={menuEnter()}
-        trigger={
-          <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
-            <Image
-              src={src}
-              onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
-              onError={() => gone.set(true)}
-              style={{ ...frame, ...size(), objectFit: "cover" }}
-            />
-          </View>
-        }
-      >
-        <MenuPanel>
-          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(src)} />
-          <If when={desktopChrome}>
-            <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(src, attachmentName(props.path))} />
-          </If>
-          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => zoomed.set(true)} />
-        </MenuPanel>
-      </ContextMenu>
+      <ImageMenu src={src} name={attachmentName(props.path)} onZoom={() => zoomed.set(true)}>
+        <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+          <Image
+            src={src}
+            onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
+            onError={() => gone.set(true)}
+            style={{ ...frame, ...size(), objectFit: "cover" }}
+          />
+        </View>
+      </ImageMenu>
       {viewer}
     </If>
   );
@@ -1078,6 +1113,38 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
   );
 }
 
+/** The dialogs and system alerts on screen, newest last. Escape is the top one's: the page's own binding (a pending reply, the sidebar) stands back. */
+type Layer = {
+  /** Closes it where NSH does not (`appCloses`); a system alert has none. */
+  close?: () => void;
+  appCloses: boolean;
+};
+const layers = signal<Layer[]>([]);
+/** Puts a layer on top; the result takes it away. */
+function addLayer(layer: Layer) {
+  layers.set([...untracked(layers), layer]);
+  return () => layers.set(untracked(layers).filter((l) => l !== layer));
+}
+/**
+ * Tells Escape about a `Dialog` or `Sheet`. NSH closes the newest one itself, but not on a hardware keyboard on Android, nor
+ * (before NSH 0.11, longbridge/nsh#6374) on Windows while one of its fields has the focus (`fields`): there the app does.
+ */
+function dialogLayer(open: () => boolean, close: () => void, fields = false) {
+  effect(() => {
+    if (!open()) return;
+    cleanup(addLayer({ close: () => untracked(close), appCloses: touch || (fields && platform.os === "windows") }));
+  });
+}
+/** `AlertDialog.show`, on top of the layers while it shows. */
+const showAlert: typeof AlertDialog.show = async (options) => {
+  const done = addLayer({ appCloses: false });
+  try {
+    return await AlertDialog.show(options);
+  } finally {
+    done();
+  }
+};
+
 /**
  * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
  * shadow. Desktops keep it inset over the scrim.
@@ -1105,7 +1172,8 @@ const zoomButton = (off: boolean): ViewStyle => ({
  * controls, mounted only while it is the page on screen and the viewer is open. A message's attachments and the composer's own
  * thumbnails both open it, so it takes ready URLs rather than hub paths.
  */
-function ImagePager(props: { urls: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
+function ImagePager(props: { urls: string[]; /** The file names to save the images under, by page (by default the ones in the URLs). */ names?: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
+  dialogLayer(() => true, () => props.onClose()); // mounted only while its Dialog is open
   const index = signal(props.start());
   // the viewer stays mounted between openings: follow the image the caller last pressed
   effect(() => index.set(props.start()));
@@ -1173,14 +1241,16 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
                   scrollbar={false}
                   style={{ flex: 1 }}
                 >
-                  <View
-                    accessibilityLabel={L("Close image", "关闭大图")}
-                    // zoomed in, a press zooms back out; at full view it closes
-                    onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
-                    style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
-                  >
-                    <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-                  </View>
+                  <ImageMenu src={p()} name={props.names?.[i()] ?? attachmentName(p())}>
+                    <View
+                      accessibilityLabel={L("Close image", "关闭大图")}
+                      // zoomed in, a press zooms back out; at full view it closes
+                      onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
+                      style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
+                    >
+                      <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
+                    </View>
+                  </ImageMenu>
                 </Scroll>
               </If>
             </CarouselItem>
@@ -1341,6 +1411,10 @@ function DocAttachment(props: { src: string; name: string; testID?: string }) {
 const releaseKeyboard = () => { if (platform.os === "macos") Keyboard.dismiss(); };
 
 const DOC_SCALES = [0.875, 1, 1.125, 1.25, 1.4];
+/** The reader's text column, its side padding included. */
+const DOC_COLUMN = 760;
+/** The most a wide table reaches past the text on each side, so on a very wide window it still belongs to the text. */
+const DOC_TABLE_ROOM = 200;
 /** The narrowest reader that also lists recent reports: a 220pt list plus room for the text. */
 const DOC_LIST_MIN_PANE = 600;
 /** The reader's report list is folded away to give the text the whole pane; kept for the session. */
@@ -1364,6 +1438,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
   // left on macOS, caption buttons on the right on Windows and Linux): keep the buttons clear of them
   const edge = () => hasWindow && props.mode === "dialog" && !!props.expanded;
   const step = signal(1);
+  const padding = () => (props.wide ? 28 : 20);
   // looked up once per report, so a re-render never fetches again by itself
   const cell = computed(() => { const src = props.doc.src; return untracked(() => docBody(src)); });
   const body = () => cell()();
@@ -1375,6 +1450,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
     const t = setTimeout(() => shown.set(src), 16);
     cleanup(() => clearTimeout(t));
   });
+  // only a report with a table takes the classes: TextView lays a very long list out in full when it has any
+  const tables = () => (/\||<table/i.test(body().text ?? "") ? wideTables(DOC_COLUMN, padding(), DOC_TABLE_ROOM) : undefined);
   const ready = () => shown() === props.doc.src && body().text !== null;
   const btn = (p: { id: string; icon: IconName; label: string; on?: boolean; disabled?: boolean; pop?: boolean; onPress: () => void }) => (
     <IconButton testID={p.id} icon={p.icon} label={p.label} size="sm" selected={p.on} disabled={p.disabled} pop={p.pop} onPress={p.onPress} />
@@ -1446,8 +1523,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
           </View>
         </Scroll>
       </If>
-      <Scroll style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
-        <View selectable style={{ width: "100%", maxWidth: 760, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 28 : 20, paddingTop: 28, paddingBottom: 48 }}>
+      <Scroll class="@container" style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
+        <View selectable style={{ width: "100%", maxWidth: DOC_COLUMN, alignSelf: "center", gap: 12, paddingHorizontal: padding(), paddingTop: 28, paddingBottom: 48 }}>
           <If when={ready()} else={
             <View style={{ gap: 10, alignItems: "flex-start" }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1459,7 +1536,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
               </If>
             </View>
           }>
-            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report />
+            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report classes={tables()} />
           </If>
         </View>
       </Scroll>
@@ -1550,12 +1627,12 @@ const noticeGlass = (cornerRadius: number): ViewStyle => ({
   boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
 });
 
-type SendState = "sending" | "sent" | "failed";
+type SendState = "sent" | "failed";
 /** How long the floating status stays once the message is sent (or failed), fade-out included. */
 const SEND_STATUS_MS = 1600;
 /**
- * Above the composer while the reader is up in the history: 已发送 (or 发送失败) once the hub answers, then fades away.
- * Glass like the back-to-bottom pill; it rises in, and the check pops in when the hub confirms.
+ * Above the composer while the reader is up in the history: 已发送 as soon as the message joins the timeline below (or
+ * 发送失败 when it could not be delivered), then fades away. Glass like the back-to-bottom pill; it rises in, and the check pops in.
  */
 function SendStatusPill(props: { state: SendState }) {
   const still = reduceMotion();
@@ -1570,8 +1647,8 @@ function SendStatusPill(props: { state: SendState }) {
   cleanup(() => clearTimeout(fadeTimer));
   effect(() => {
     const st = props.state;
-    if (st === "sending") return;
     untracked(() => {
+      if (st === "failed") show.timing(1, { duration: 0 }); // it may have begun to fade as 已发送
       if (st === "sent") pop.timing(1, { duration: still ? 0 : 200, easing: "easeOut" });
       clearTimeout(fadeTimer);
       fadeTimer = setTimeout(() => show.timing(0, { duration: still ? 0 : 260, easing: "easeIn" }), SEND_STATUS_MS - 300);
@@ -1581,7 +1658,7 @@ function SendStatusPill(props: { state: SendState }) {
   return (
     <View
       testID="send-status"
-      accessibilityLabel={props.state === "sending" ? L("Sending…", "发送中…") : props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
+      accessibilityLabel={props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -1596,10 +1673,9 @@ function SendStatusPill(props: { state: SendState }) {
       <If when={props.state === "sent"}>
         <View style={{ opacity: pop, transform: [{ scale: pop }] }}><Icon name="check" size={14} weight={2.2} tint={colors.text} /></View>
       </If>
-      <If when={props.state === "sending"}><Spinner size={12} tint={colors.muted} /></If>
       <If when={props.state === "failed"}><Icon name="close" size={14} tint={colors.danger} /></If>
       <Text style={{ fontSize: 13, fontWeight: "500", color: tint() }}>
-        {props.state === "sending" ? L("Sending…", "发送中…") : props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
+        {props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
       </Text>
     </View>
   );
@@ -1845,13 +1921,13 @@ function OwnerBubble(props: { hub: Hub; event: HubEvent; out?: Outgoing; onRetry
         <If
           when={props.out?.state === "failed"}
           else={
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: touch ? 28 : 24 }}>
               <If when={e.text.trim()}>
                 <MsgActions id={e.id} text={/^[DLP]-[A-Z]?\d{4} \S/.test(e.text) && !e.text.includes("\n") ? answerText(e.text) : e.text} show={() => touch || over()} align="flex-end" />
               </If>
               {/* only while it can still be taken back; the row keeps its height when this goes */}
               <If when={props.out?.state === "held"}>
-                <View role="button" testID="recall-send" accessibilityLabel={L("Undo", "撤回")} onPress={() => props.onRecall?.()} hoverStyle={hovered()} style={{ height: 28, paddingHorizontal: 6, borderRadius: 6, justifyContent: "center", cursor: "pointer" }}>
+                <View role="button" testID="recall-send" accessibilityLabel={L("Undo", "撤回")} onPress={() => props.onRecall?.()} hoverStyle={hovered()} style={{ height: touch ? 28 : 24, paddingHorizontal: 6, borderRadius: 6, justifyContent: "center", cursor: "pointer" }}>
                   <Text style={{ fontSize: size.tiny, fontWeight: "600", color: colors.muted }}>{L("Undo", "撤回")}</Text>
                 </View>
               </If>
@@ -1956,6 +2032,8 @@ function Message(props: {
   hub: Hub;
   event: HubEvent;
   answered: () => Set<string>;
+  /** Where a card's answer or withdrawal is looked up; the live feed by default (a task's page adds its older messages). */
+  events?: () => HubEvent[];
   /** The pending ask the keyboard acts on. */
   target: () => string | null;
   onAnswer: (ref: string, choice: string) => void;
@@ -1990,7 +2068,8 @@ function Message(props: {
     </View>
   );
   const done = () => !!e.ref && props.answered().has(e.ref);
-  const picked = () => (e.ref && done() ? answerOf(props.hub.events(), e.ref) : null);
+  const picked = () => (e.ref && done() ? answerOf(props.events?.() ?? props.hub.events(), e.ref) : null);
+  const withdrawn = () => (ask && done() ? withdrawalOf(props.events?.() ?? props.hub.events(), e.ref!) : undefined);
   const targeted = () => ask && !done() && props.target() === e.ref;
   const rec = recommended(e);
   // a phone has no width to spare: the avatar sits in the name's row, and the message takes the whole column
@@ -2037,7 +2116,10 @@ function Message(props: {
               <Badge label={tag ?? L("Needs you", "需要你")} variant={done() ? "neutral" : "warn"} />
               <Text style={{ fontFamily: MONO, fontSize: 13, color: colors.muted }}>{e.ref}</Text>
               <View style={{ flex: 1 }} />
-              <If when={done()}>
+              <If when={withdrawn()}>
+                <Text testID={`withdrawn-${e.ref}`} style={{ fontSize: 13, color: colors.muted }}>{L("Withdrawn", "已撤回")}</Text>
+              </If>
+              <If when={done() && !withdrawn()}>
                 <View testID={`replied-${e.ref}`} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                   <Icon name="check" size={14} tint={colors.up} />
                   <Text style={{ fontSize: 13, color: colors.up }}>{L("Replied", "已回复")}</Text>
@@ -2067,6 +2149,9 @@ function Message(props: {
               {/* answered: the card is a record, not a second chance to send; a free-text answer shows as it was sent */}
               <If when={done() && picked() && !choicesOf(e).some((c) => c.toUpperCase() === picked()!.toUpperCase())}>
                 <Text testID={`answer-${e.ref}`} style={{ fontSize: size.small, color: colors.muted }}>{L(`Your reply: ${answerText(`${e.ref} ${picked()}`)}`, `你的回复：${answerText(`${e.ref} ${picked()}`)}`)}</Text>
+              </If>
+              <If when={withdrawn()}>
+                {(w) => <View testID={`withdrawn-reason-${e.ref}`} selectable><Rich text={w().withdrawn!} quiet /></View>}
               </If>
               <If when={!done()}>
                 <Button testID={`other-${e.ref}`} label={L("Other instructions…", "其他指示…")} variant="outline" onPress={() => props.onReply(e.ref!)} />
@@ -2269,6 +2354,7 @@ function ChannelHeader(props: { channels: Channels; slug: string }) {
                   />
                   <TextField
                     testID="channel-goal-input"
+                    autoCorrect
                     value={goal()}
                     onChange={goal.set}
                     onSubmit={() => void saveGoal()}
@@ -2559,8 +2645,10 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const saying = signal<HubEvent[]>([]);
   const talk = computed(() => {
     const refs = new Set([props.id, ...(older()?.decisions ?? []), ...(t()?.decision ? [t()!.decision!] : [])]);
-    return merge(merge(older()?.events ?? [], props.hub.events()), saying()).filter((e) => !!e.ref && refs.has(e.ref) && (e.thread || !(isHub(e.from) && e.kind === "system")));
+    return merge(merge(older()?.events ?? [], props.hub.events()), saying()).filter((e) => !!e.ref && refs.has(e.ref) && (e.thread || e.withdrawn || !(isHub(e.from) && e.kind === "system")));
   });
+  /** The live feed with this task's older messages: where its cards' answers are looked up. */
+  const heard = computed(() => merge(props.hub.events(), talk()));
   /** What the task produced: the reports and files the team attached to it, newest first, each name once: a rewritten report is uploaded anew and only its newest copy lists (images stay in
    *  the conversation). The head lists them so a finished task's result is one press away, not a scroll down. */
   const outputs = computed(() => {
@@ -2574,11 +2662,12 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   /** The questions this task put to the owner, oldest first, each with its answer (or that it still waits), and the last run's
    *  result: the head sums up what was decided and where it ended, so the owner need not read the whole conversation. */
   const decisions = computed(() => {
-    const seen = new Set<string>(), all = talk(), out: { ref: string; ts: string; question: string; answer: string | null; ignored: boolean }[] = [];
+    const seen = new Set<string>(), all = talk(), feed = heard(), out: { ref: string; ts: string; question: string; answer: string | null; ignored: boolean }[] = [];
     for (const e of all) {
       if (!isAsk(e) || seen.has(e.ref!)) continue;
       seen.add(e.ref!);
-      const a = answerOf(merge(props.hub.events(), all), e.ref!);
+      const a = answerOf(feed, e.ref!);
+      if (a === null && withdrawalOf(feed, e.ref!)) { out.push({ ref: e.ref!, ts: e.ts, question: askLine(e.text) || e.ref!, answer: L("Withdrawn", "已撤回"), ignored: true }); continue; }
       const opt = a && a !== IGNORE ? optionText(e, a.split(/[\s,，]/)[0]) : "";
       out.push({ ref: e.ref!, ts: e.ts, question: askLine(e.text) || e.ref!, answer: a === null ? null : a === IGNORE ? L("Ignored", "忽略") : opt && opt !== choiceLabel(a) ? opt : answerText(`${e.ref} ${a}`), ignored: a === IGNORE });
     }
@@ -2587,7 +2676,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const lastRun = computed(() => { const r = older()?.runs ?? t()?.runs ?? []; const x = r[r.length - 1]; return x && t()?.state !== "active" && x.summary ? x : null; });
   const conversation = computed(() => taskConversation({ ...older(), ...t(), id: props.id, title: t()?.title ?? "", agent: t()?.agent ?? "", request: older()?.request ?? t()?.request, runs: older()?.runs ?? t()?.runs }, talk()));
   const timeline = computed(() => rows(conversation()));
-  const settled = computed(() => answeredIds(merge(props.hub.events(), talk())));
+  const settled = computed(() => answeredIds(heard()));
   const text = signal("");
   let taskComposer: InputRef | undefined;
   let taskCaret: { start: number; end: number } | null = null;
@@ -2602,7 +2691,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if (!v && !sent.length) return;
     // reads as sent at once; only a failure brings the words back to the box, with the reason
     const id = `local:${++said}`;
-    saying.update((l) => [...l, { id, ts: new Date().toISOString(), from: "owner", kind: "owner", ref: props.id, thread: true, text: v, ...(sent.length ? { attachments: sent.map((f) => f.preview) } : {}) }]);
+    saying.update((l) => [...l, { id, ts: sentAt(untracked(conversation)), from: "owner", kind: "owner", ref: props.id, thread: true, text: v, ...(sent.length ? { attachments: sent.map((f) => f.preview) } : {}) }]);
     text.set("");
     note.set("");
     files.note.set(null);
@@ -2703,7 +2792,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if ("day" in row) return <Text style={{ alignSelf: "center", fontSize: 13, color: colors.faint, marginTop: 22, marginBottom: 8 }}>{dayLabel(row.day)}</Text>;
     const e = row.event;
     if (e.from === "owner") return <OwnerBubble hub={props.hub} event={e} />;
-    return <Message hub={props.hub} event={e} answered={settled} target={() => null}
+    return <Message hub={props.hub} event={e} answered={settled} events={heard} target={() => null}
       onAnswer={(ref, choice) => void props.hub.send(`${ref} ${choice}`, ref, [], true).catch((err) => note.set(String((err as Error)?.message ?? err)))}
       onReply={() => hint.set(L("Write your instructions in the box below.", "在下面的输入框继续说。"))} />;
   };
@@ -2759,7 +2848,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             <Each of={files.list()} key={(a) => a.id}>
               {(a) => (
                 <View testID="task-attachment" style={{ width: 56, height: 56 }}>
-                  <If when={a().type === "text/markdown"} else={<Image src={a().preview} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />}>
+                  <If when={a().type === "text/markdown"} else={
+                    <ImageMenu src={a().preview} name={a().name}>
+                      <Image src={a().preview} accessibilityLabel={a().name} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />
+                    </ImageMenu>
+                  }>
                     <PastedDoc name={a().name} size={56} />
                   </If>
                   <View
@@ -2998,7 +3091,7 @@ function SideEmpty(props: { text: string }) {
 /** Ask before ending a task: cancel it, or mark it done when the owner finished it himself. */
 async function confirmEndTask(id: string, done: boolean, running: boolean): Promise<boolean> {
   const r = done
-    ? await AlertDialog.show({
+    ? await showAlert({
       title: L(`Mark ${id} as done?`, `把 ${id} 标记为完成？`),
       description: running ? L("The running agent will be stopped and the task marked done.", "正在运行的 agent 会被停下，任务记为完成。") : L("The task will be marked done and won’t run again.", "任务记为完成，不再执行。"),
       actions: [
@@ -3006,7 +3099,7 @@ async function confirmEndTask(id: string, done: boolean, running: boolean): Prom
         { id: "end", label: L("Mark as done", "标记完成") },
       ],
     })
-    : await AlertDialog.show({
+    : await showAlert({
       title: L(`Cancel ${id}?`, `取消 ${id}？`),
       description: running ? L("The running agent will be stopped. Changes it already made stay in the repository.", "正在运行的 agent 会被停下，已经做了的改动保留在仓库里。") : L("This task won’t run again.", "这个任务不会再执行。"),
       actions: [
@@ -3362,16 +3455,23 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
     <Icon name="chevron-up" size={12} tint={colors.faint} />
   </>;
   if (ios) {
-    /** iOS: the system sheet, its rows in the grouped-list style of Settings. */
+    /** iOS: the system sheet: the appearance as segments, then one card of rows. The languages are a page behind their row. */
     const open = signal(false);
-    /** The sheet's rows' height, which it rests at (an estimate until they are laid out). */
-    const height = signal(360);
+    const page = signal<"menu" | "language">("menu");
+    /** The page's height, which the sheet rests at and moves to as the page changes (an estimate until it is laid out). */
+    const height = signal(320);
+    /** There was something to mark as read when the sheet opened: read then, so the row does not go as the sheet closes. */
+    const unread = signal(false);
+    const show = () => { Keyboard.dismiss(); page.set("menu"); unread.set(props.reads.main().length > 0); open.set(true); };
+    dialogLayer(open, () => open.set(false));
     /** Closes the sheet, then does what the row is for. */
     const then = (work: () => void) => () => { open.set(false); work(); };
     const icon = (name: IconName) => <Icon name={name} size={20} tint={colors.muted} />;
+    // A component, so its color follows the appearance as it is switched on the sheet itself.
+    const Heading = (p: { text: string }) => <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{p.text}</Text>;
     return (
       <>
-        <View role="button" testID="user-menu" accessibilityLabel={menuLabel()} onPress={() => { Keyboard.dismiss(); open.set(true); }} activeStyle={hovered()} style={triggerStyle()}>
+        <View role="button" testID="user-menu" accessibilityLabel={menuLabel()} onPress={show} activeStyle={hovered()} style={triggerStyle()}>
           {triggerContent()}
         </View>
         {/* The system's own sheet (UIKit): as tall as its rows, with the grabber, and on iOS 26 its floating glass. */}
@@ -3383,47 +3483,44 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
           grabber
           accessibilityLabel={menuLabel()}
         >
-          <View onLayout={({ bounds }) => height.set(Math.ceil(bounds.size.height))} style={{ gap: 22, paddingTop: 28, paddingBottom: 4 }}>
-            <View testID="user-sheet" style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 20, paddingTop: 4 }}>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
-                <If when={email()}>
-                  <Text style={{ fontSize: 14, color: colors.muted, numberOfLines: 1 }}>{priv(email())}</Text>
-                </If>
+          <View testID="user-sheet" onLayout={({ bounds }) => height.set(Math.ceil(bounds.size.height))} style={{ paddingTop: 28, paddingBottom: 4 }}>
+            <If when={page() === "language"} else={
+              <View style={{ gap: 16 }}>
+                <View style={{ gap: 2, paddingHorizontal: 20, paddingTop: 4 }}>
+                  <Heading text={account() || L("Account", "账户")} />
+                  <If when={revealed() && email()}>
+                    <Text style={{ fontSize: 14, color: colors.muted, numberOfLines: 1 }}>{email()}</Text>
+                  </If>
+                </View>
+                <View style={{ paddingHorizontal: 16 }}><AppearanceSegments glass testID="theme" /></View>
+                <Section glass>
+                  <SetRow first label={L("Settings", "设置")} leading={icon("settings")} inset={48} chevron onPress={then(props.onSettings)} testID="settings" />
+                  <SetRow label={L("Memory", "记忆")} leading={icon("scroll")} inset={48} chevron onPress={then(props.onRules)} testID="menu-memory" />
+                  <SetRow glass label={L("Language", "语言")} leading={icon("globe")} inset={48} value={LANGS.find((l) => l.id === lang())?.label} chevron onPress={() => page.set("language")} testID="menu-language" />
+                  <If when={unread()}>
+                    <SetRow label={L("Mark all as read", "全部已读")} leading={icon("check")} inset={48} onPress={then(props.reads.all)} testID="mark-all-read" />
+                  </If>
+                </Section>
               </View>
-            </View>
-            <Section title={L("Appearance", "外观")} glass>
-              {SegmentedControl
-                ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                    <SegmentedControl testID="menu-appearance"
-                      items={THEME_PREFS.map((t) => ({ title: themeTitle(t) }))}
-                      selectedIndex={THEME_PREFS.indexOf(themePref())}
-                      onChange={({ index }) => setTheme(THEME_PREFS[index] ?? "system")} />
+            }>
+              <PopIn side="right">
+                <View style={{ gap: 12 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 8, paddingRight: 20 }}>
+                    <View role="button" testID="menu-language-back" accessibilityLabel={L("Back", "返回")} onPress={() => page.set("menu")} activeStyle={hovered()}
+                      style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 22 }}>
+                      <Icon name="back" size={20} tint={colors.text} />
+                    </View>
+                    <Heading text={L("Language", "语言")} />
                   </View>
-                // A runtime without the native control: the same choice as rows.
-                : <Choices label={L("Appearance", "外观")}
-                    choices={THEME_PREFS.map((t) => ({ id: t, label: themeTitle(t), testID: `theme-${t}` }))}
-                    selected={themePref()}
-                    onPick={(id) => setTheme(id as ThemePref)} />}
-            </Section>
-            <Section title={L("Language", "语言")} glass>
-              {SegmentedControl
-                ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                    <SegmentedControl testID="menu-language"
-                      items={LANGS.map((l) => ({ title: l.label }))}
-                      selectedIndex={Math.max(0, LANGS.findIndex((l) => l.id === lang()))}
-                      onChange={({ index }) => { const l = LANGS[index]; if (l && l.id !== lang()) pickLang(l.id); }} />
-                  </View>
-                : <Choices label={L("Language", "语言")}
-                    choices={LANGS.map((l) => ({ id: l.id, label: l.label, testID: `menu-lang-${l.id}` }))}
-                    selected={lang()}
-                    onPick={(id) => pickLang(id)} />}
-            </Section>
-            <Section glass>
-              <SetRow first label={L("Memory", "记忆")} leading={icon("scroll")} inset={48} chevron onPress={then(props.onRules)} testID="menu-memory" />
-              <SetRow label={L("Settings", "设置")} leading={icon("settings")} inset={48} chevron onPress={then(props.onSettings)} testID="settings" />
-              <SetRow label={L("Mark all as read", "全部已读")} leading={icon("check")} inset={48} disabled={!props.reads.main().length} onPress={then(props.reads.all)} testID="mark-all-read" />
-            </Section>
+                  <Section glass>
+                    <Choices label={L("Language", "语言")}
+                      choices={LANGS.map((l) => ({ id: l.id, label: l.label, testID: `menu-lang-${l.id}` }))}
+                      selected={lang()}
+                      onPick={(id) => { pickLang(id); page.set("menu"); }} />
+                  </Section>
+                </View>
+              </PopIn>
+            </If>
           </View>
         </Dialog>
       </>
@@ -3686,6 +3783,7 @@ function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unk
             </View>
             <Input
               autoComplete="off"
+              autoCorrect={false}
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
@@ -3738,7 +3836,7 @@ const AUTONOMY_DETAIL = (): Record<string, string> => ({
   autonomous: L("Decides on its own, asks only about high-risk things", "自己拿主意，只有高风险的事才问你"),
 });
 const cliDetail = (c: string[]) => {
-  const name = (x: string) => cliLabel([x]).replace(/^(仅|only)\s*/i, "");
+  const name = (x: string) => cliLabel([x]).replace(/^仅\s*|\s*only$/i, "");
   return c.length === 1
     ? L(`Only ${name(c[0]!)}`, `只用 ${name(c[0]!)}`)
     : L(`${name(c[0]!)} first, then ${name(c[1]!)} on failure or when out of quota`, `先用 ${name(c[0]!)}，失败或额度用尽时换 ${name(c[1]!)}`);
@@ -4479,8 +4577,10 @@ function notifyModel(push: Push, view: () => SettingsView | null, save: (patch: 
   return { prefs, setPrefs, state, short };
 }
 
-/** A grouped, inset section: a muted title above, rows on one rounded surface, a hint below. */
-/** `glass`: on a glass sheet, a card that keeps the material's tint and its rows readable over what is behind. */
+/**
+ * A grouped, inset section: a muted title above, rows on one rounded surface, a hint below. `glass`: on a glass sheet, the
+ * card is a thin wash of the material rather than a slab over it.
+ */
 function Section(props: { title?: string; hint?: string; testID?: string; glass?: boolean; children: JSX.Element }) {
   return (
     <View testID={props.testID} style={{ gap: 7 }}>
@@ -4489,7 +4589,7 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
       </If>
       {/* iOS draws a grouped card with no edge, as the system's Settings; elsewhere a hairline, as the composer's. */}
       <View style={{ marginHorizontal: 16, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden",
-        ...(props.glass ? { backgroundColor: alpha(colors.surface, 0.75) }
+        ...(props.glass ? { backgroundColor: alpha(colors.text, fill.rest) }
           : platform.os === "ios" ? { backgroundColor: colors.surface }
           : { borderWidth: 0.5, borderColor: alpha(colors.text, 0.12), backgroundColor: colors.surface }) }}>{props.children}</View>
       <If when={props.hint}>
@@ -4527,7 +4627,7 @@ const fleetLine = (hub: Hub, now = Date.now()): { text: string; busy: boolean; t
 /** Ask every machine to update to the latest code; the primary also redeploys the web app and the Worker. */
 async function updateAllMachines(hub: Hub) {
   if (fleetLine(hub)?.busy) return;
-  const r = await AlertDialog.show({
+  const r = await showAlert({
     title: L("Update all machines?", "更新所有机器？"),
     description: L("Each machine pulls the latest code and restarts. Idle machines update now; busy ones restart when their tasks finish. The primary also redeploys the server.", "每台机器拉取最新代码后重启：空闲的马上更新，有任务在跑的等跑完再重启。主控机同时重新发布线上。"),
     actions: [
@@ -4845,7 +4945,7 @@ function AccountRows(props: { settings: Settings }) {
   const removeHost = async () => {
     const r = cur();
     if (!r) return;
-    const res = await AlertDialog.show({
+    const res = await showAlert({
       title: L("Delete Host?", "删除 Host？"),
       description: L("Machines call the official Anthropic API with this key within a minute.", "各机器一分钟内改用这个 Key 直连 Anthropic 官方 API。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
@@ -4856,7 +4956,7 @@ function AccountRows(props: { settings: Settings }) {
     for (const h of hosts) if (!(await st.putSecret(h.name, null))) return;
   };
   const remove = async (r: AccountRow) => {
-    const res = await AlertDialog.show({
+    const res = await showAlert({
       title: L(`Delete account ${shown(r)}?`, `删除账号 ${shown(r)}？`),
       description: L("Machines stop using it at their next key refresh (within a minute).", "各机器在下次刷新密钥时（一分钟内）停止使用它。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
@@ -5079,7 +5179,7 @@ function AllowIpRows(props: { hub: Hub }) {
     if (r?.ok) { view.set(r.data as unknown as AllowView); draft.set(null); void watch(); return; }
     const msg = String(r?.data.error ?? L(`Couldn’t save (${r?.status ?? "offline"})`, `保存失败（${r?.status ?? "离线"}）`));
     if (r?.data.code === "machines") {
-      const a = await AlertDialog.show({
+      const a = await showAlert({
         title: L("Shut out a machine?", "要挡住机器吗？"), description: msg,
         actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "save", label: L("Save anyway", "仍然保存"), role: "destructive" }],
       });
@@ -5228,6 +5328,7 @@ function PairsField(props: { label: string; value: string; onChange: (v: string)
       <FieldLabel label={props.label} />
       <Input
         autoComplete="off"
+        autoCorrect={false}
         testID={props.testID}
         multiline
         value={props.value}
@@ -5516,6 +5617,8 @@ function SetRow(props: {
   /** Under the label and detail (a progress line). */
   below?: JSX.Element;
   inset?: number;
+  /** On a glass sheet, whose dark material is too light for the faint tone: the value is a wash of the text. */
+  glass?: boolean;
   disabled?: boolean;
   onPress?: () => void;
   testID?: string;
@@ -5528,7 +5631,7 @@ function SetRow(props: {
       accessibilityLabel={props.onPress ? [props.label, props.value].filter(Boolean).join("，") : undefined}
       accessibilityState={props.onPress ? { disabled: !!props.disabled } : undefined}
       onPress={press()}
-      class={props.onPress && !props.disabled ? "active:bg-raised" : undefined}
+      activeStyle={props.onPress && !props.disabled ? hovered() : undefined}
       style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 9 }}
     >
       <If when={!props.first}>
@@ -5557,13 +5660,42 @@ function SetRow(props: {
         {props.below}
       </View>
       <If when={props.value}>
-        <Text style={{ flexShrink: 1, fontSize: 15, color: colors.faint, numberOfLines: 1 }}>{props.value}</Text>
+        <Text style={{ flexShrink: 1, fontSize: 15, color: props.glass ? alpha(colors.text, 0.85) : colors.faint, numberOfLines: 1 }}>{props.value}</Text>
       </If>
       {props.trailing}
       <If when={props.chevron}>
         <Icon name="chevron" size={12} tint={colors.faint} />
       </If>
     </View>
+  );
+}
+
+/** Settings → Slack / Discord: which AI handles its messages, first choice first, apart from the lead's own order in
+ *  Members. Hidden while the primary is too old to report it. */
+function WatchAgentRow(props: { id: "slack" | "discord"; settings: Settings; order?: string[]; hint: string; save: (cli: string[]) => void }) {
+  const lead = () => props.settings.view()?.effective.agents.find((a) => a.id === "lead")?.clis;
+  const follow = () => L(`Same as ${displayName("lead")}`, `跟随${displayName("lead")}`);
+  const options = (): DropdownOption[] => [
+    { id: "", label: follow(), detail: lead() ? L(`Now ${cliLabel(lead()!)}, set in Members`, `当前：${cliLabel(lead()!)}，在「成员」里设置`) : undefined, testID: `${props.id}-agent-default` },
+    ...(props.settings.view()?.options.clis ?? []).map((c) => ({ id: cliKey(c), label: cliLabel(c), detail: cliDetail(c), testID: `${props.id}-agent-${cliKey(c)}` })),
+  ];
+  return (
+    <If when={props.order}>
+      <SettingsItem testID={`${props.id}-agent`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Agent priority", "Agent 优先级")}</Text>
+          <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{props.hint}</Text>
+        </View>
+        <Dropdown
+          testID={`${props.id}-agent-menu`}
+          label={L("Use", "使用")}
+          value={props.order!.length ? cliLabel(props.order!) : follow()}
+          options={options()}
+          selected={cliKey(props.order!)}
+          onPick={(id) => props.save(id ? id.split(",") : [])}
+        />
+      </SettingsItem>
+    </If>
   );
 }
 
@@ -5828,6 +5960,8 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
               </View>
               <Switch testID="discord-enabled" label={L("Watch Discord", "关注 Discord")} checked={v().rules.enabled} onChange={(on) => void save(patches.discord({ enabled: on }))} />
             </SettingsItem>
+            <WatchAgentRow id="discord" settings={st} order={v().rules.cli} save={(cli) => void save(patches.discord({ cli }))}
+              hint={L("For answers and the daily digest", "用于解答和每日汇总")} />
           </W>
           <W title={L("Connect your bot", "连接 Bot")} hint={L(
             "A bot of your own, in the servers you invite it to. It only asks for View Channels, Read Message History, Send Messages and Send Messages in Threads. The token is sealed and stays with your machines; Noop never shows it again.",
@@ -5996,6 +6130,8 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
               </View>
               <Switch testID="slack-enabled" label={L("Watch Slack", "关注 Slack")} checked={v().rules.enabled} onChange={(on) => void save(patches.slack({ enabled: on }))} />
             </SettingsItem>
+            <WatchAgentRow id="slack" settings={st} order={v().rules.cli} save={(cli) => void save(patches.slack({ cli }))}
+              hint={L("Handles your Slack messages", "处理 Slack 消息和代答")} />
             <If when={v().rules.enabled}>
               <SlackCheckRows hub={props.hub} view={v} reload={st.load} />
             </If>
@@ -6205,7 +6341,7 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
   const eff = () => view()?.effective;
   const is = (s: PhoneSection) => props.section === s;
   async function logout() {
-    const r = await AlertDialog.show({
+    const r = await showAlert({
       title: L("Sign out?", "退出登录？"),
       description: L("Notifications will be turned off on this device, and you’ll need to sign in again next time.", "这台设备会关闭通知，下次打开需要重新登录。"),
       actions: [
@@ -6220,20 +6356,8 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
     <Grouped testID={`phone-settings-${props.section}`} settings={props.settings}>
       <If when={is("general")}>
         <If when={platform.os === "ios"}>
-          {/* iOS: the system's segmented control (Liquid Glass on iOS 26); the account menu has the same choice as checks. */}
           <Section title={L("Appearance", "外观")}>
-            {SegmentedControl
-              ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                  <SegmentedControl testID="settings-appearance"
-                    items={THEME_PREFS.map((t) => ({ title: themeTitle(t) }))}
-                    selectedIndex={THEME_PREFS.indexOf(themePref())}
-                    onChange={({ index }) => setTheme(THEME_PREFS[index] ?? "system")} />
-                </View>
-              // A runtime without the native control: the same choice as rows, like the language below.
-              : <Choices label={L("Appearance", "外观")}
-                  choices={THEME_PREFS.map((t) => ({ id: t, label: themeTitle(t), testID: `settings-appearance-${t}` }))}
-                  selected={themePref()}
-                  onPick={(id) => setTheme(id as ThemePref)} />}
+            <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}><AppearanceSegments testID="settings-appearance" /></View>
           </Section>
         </If>
         <Section title={L("Language", "语言")}>
@@ -6648,6 +6772,7 @@ const SHORTCUTS = (): [string, string][] => [
 
 /** The keyboard shortcuts, in a `Dialog`: Escape, the backdrop and the close button close it. */
 function HelpSheet(props: { open: boolean; onClose: () => void }) {
+  dialogLayer(() => props.open, () => props.onClose());
   return (
     <Dialog
       testID="help"
@@ -6885,6 +7010,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     });
   }
   const shownDoc = () => { const d = reading(); return d && d.at === readerAt() ? d : null; };
+  dialogLayer(() => !!shownDoc(), () => reading.set(null));
   /** Every report the team attached to a message (main chat, channels and tasks), newest first, for the Reports page. */
   const allReports = computed(() => recentDocs(hub.events(), Date.now(), Infinity).map((d) => ({ src: mediaUrl(hub.cfg.url, hub.cfg.token, d.path), name: d.name, ts: d.ts })));
   const toggleReaderWide = () => { if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut")); readerWide.set(!untracked(readerWide)); };
@@ -7107,20 +7233,19 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // A message reads as sent at once but leaves a few seconds later, so 撤回 (or Mod+Z) can still take it back.
   const UNDO_MS = 5000;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
-  /** The message the floating send status follows, sent while the reader was up in the history. */
+  /** The message the floating send status is about, sent while the reader was up in the history. Like its bubble, it reads
+   *  as sent at once: the hold before delivery is ours (it keeps Undo open), so waiting for the hub would look like lag. */
   const statusId = signal<string | null>(null);
   let statusTimer: ReturnType<typeof setTimeout>;
   cleanup(() => clearTimeout(statusTimer));
   const sendStatus = computed((): SendState | null => {
     const id = statusId();
     if (!id) return null;
-    const o = outbox().find((x) => x.id === id);
-    return !o ? "sent" : o.state === "failed" ? "failed" : "sending";
+    return outbox().some((x) => x.id === id && x.state === "failed") ? "failed" : "sent";
   });
   effect(() => {
-    const st = sendStatus();
-    if (st === "sent" || st === "failed") {
-      const id = untracked(statusId);
+    const id = statusId();
+    if (sendStatus()) {
       clearTimeout(statusTimer);
       statusTimer = setTimeout(() => { if (untracked(statusId) === id) statusId.set(null); }, SEND_STATUS_MS);
     }
@@ -7128,13 +7253,14 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // Back at the end, the message itself is in sight.
   effect(() => { if (atEnd()) untracked(() => statusId.set(null)); });
   function send(text: string, ref: string | null, id = `local:${crypto.randomUUID()}`, files: Attachment[] = [], silent = false) {
-    const ts = new Date().toISOString();
+    const ts = sentAt(untracked(shown));
     const channel = untracked(scope) ?? undefined;
     outbox.update((o) => [...o.filter((x) => x.id !== id), { id, ts, text, ref, files, state: "held", channel }]);
     // answering a card is a quiet act: the reader stays where the card is. Reading further up, the
-    // reader stays too, and a status above the composer follows the message from sending to sent.
+    // reader stays too, and a status above the composer says at once that the message is in the timeline.
     if (!silent) {
-      if (untracked(atEnd)) jumpToEnd();
+      // The list follows its end in the same frame; no glide on top, which would hold the message back.
+      if (untracked(atEnd)) { cancelJump(); unseen.set(0); toEnd(); }
       else { clearTimeout(statusTimer); statusId.set(id); }
     }
     holds.set(id, setTimeout(() => { holds.delete(id); void deliver(id); }, UNDO_MS));
@@ -7182,6 +7308,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     const o = outbox().find((x) => x.id === id);
     if (!o || o.state === "sending") return;
     const { text, ref, files, channel } = o;
+    if (o.state === "failed" && untracked(statusId) === id) statusId.set(null); // retried: nothing to say until it is known
     outbox.update((l) => l.map((x) => (x.id === id ? { ...x, state: "sending" } : x)));
     try {
       markSent(await hub.send(text, ref, files, false, id, channel));
@@ -7189,6 +7316,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       outbox.update((o) => o.filter((x) => x.id !== id));
     } catch {
       outbox.update((o) => o.map((x) => (x.id === id ? { ...x, state: "failed" } : x)));
+      // its bubble says so too, but the reader up in the history cannot see it
+      if (!untracked(atEnd) && untracked(outbox).some((x) => x.id === id) && (channel ?? null) === untracked(scope)) statusId.set(id);
     }
   }
   // Commands: a draft of "/<query>" lists the built-in and saved commands; Return runs the first one.
@@ -7558,15 +7687,22 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     },
     { when: "always" },
   );
-  keymap.bind("escape", () => {
-    if (help()) help.set(false);
-    else if (shownDoc()) reading.set(null);
-    else if (drawer()) drawer.set(false);
-    else if (replyTo()) replyTo.set(null);
-    else if (focused()) composer?.blur();
-    else if (dialogStack.length) dialogStack[dialogStack.length - 1](); // close the top dialog, never the page under it
-    else if (nav.routes().length > 1) nav.pop();
-  }, { when: "always" });
+  // Escape is NSH's: it closes the newest menu, alert or dialog, else leaves the focused field, else goes back a page. A
+  // binding takes the key from all of them, so it exists only while there is something NSH does not do by itself. The command
+  // list has its own. Touch devices with a hardware keyboard do not leave a field or a page by themselves.
+  const cancel = (): (() => void) | undefined => {
+    const top = layers().at(-1);
+    if (top) return top.appCloses ? top.close : undefined;
+    if (slash() != null) return undefined;
+    if (drawer()) return () => drawer.set(false);
+    if (replyTo()) return () => replyTo.set(null);
+    if (touch && focused()) return () => composer?.blur();
+    if (touch && nav.routes().length > 1) return () => nav.pop();
+  };
+  effect(() => {
+    const run = cancel();
+    if (run) cleanup(keymap.bind("escape", run, { when: "always" }));
+  });
 
   const sidebar = (inDrawer: boolean) => (
     <Sidebar
@@ -7714,11 +7850,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                     const arriving = timelineWindow.takeArrival(row.event.id) && !reduceMotion();
                     if (row.event.kind === "owner") {
                       const out = () => outbox().find((o) => o.id === row.event.id);
-                      // Just sent from the composer below: the bubble rises out of the input into its place.
+                      // Just sent: readable in its place from the first frame, with only a small settle. Fading in, or
+                      // rising from behind the composer, leaves an empty gap where the message should be: it looks like lag.
                       const sent = arriving && untracked(out) !== undefined;
                       const entrance = arriving ? createMotion({
                         enter: sent
-                          ? { keyframes: { opacity: [0, 1], translateY: [Math.min(composerHeight(), 120), 0], scale: [0.92, 1] }, duration: 260, easing: "easeOut" }
+                          ? { keyframes: { translateY: [10, 0], scale: [0.97, 1] }, duration: 160, easing: "easeOut" }
                           : { keyframes: { opacity: [0, 1], translateY: [8, 0] }, duration: 180, easing: "easeOut" },
                       }) : undefined;
                       return <View testID={sent ? "sent-entrance" : undefined} style={[entrance?.style ?? null, { transformOrigin: "right bottom" }]}><OwnerBubble hub={hub} event={row.event} out={out()} onRetry={() => void deliver(row.event.id)} onRecall={() => undo(row.event.id)} onRef={pick} /></View>;
@@ -7780,12 +7917,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               </View>
             </If>
 
-            {/* No "Sending…": the hold before delivery is ours (it keeps Undo open), so only the outcome shows. */}
-            <If when={sendStatus() && sendStatus() !== "sending"}>
+            {/* keyed by the message: a second one sent while this shows gets its own */}
+            <Each of={statusId() ? [statusId()!] : []} key={(id) => id}>{() => (
               <View style={{ position: "absolute", left: 0, right: 0, bottom: composerHeight() + (!atEnd() && shown().length > 0 ? 50 : 4), paddingVertical: 4, alignItems: "center", pointerEvents: "none" }}>
-                <SendStatusPill state={sendStatus()!} />
+                <SendStatusPill state={sendStatus() ?? "sent"} />
               </View>
-            </If>
+            )}</Each>
 
           {/* The composer floats over the timeline, which scrolls on under its glass. */}
           <View
@@ -7892,17 +8029,19 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         {(a) => (
                           <View testID="attachment" style={{ width: 64, height: 64 }}>
                             <If when={a().type === "text/markdown"} else={
-                              <View
-                                role="button"
-                                accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
-                                onPress={() => viewing.set(a().id)}
-                                style={{ width: 64, height: 64, cursor: "pointer" }}
-                              >
-                                <Image
-                                  src={a().preview}
-                                  style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
-                                />
-                              </View>
+                              <ImageMenu src={a().preview} name={a().name} onZoom={() => viewing.set(a().id)}>
+                                <View
+                                  role="button"
+                                  accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
+                                  onPress={() => viewing.set(a().id)}
+                                  style={{ width: 64, height: 64, cursor: "pointer" }}
+                                >
+                                  <Image
+                                    src={a().preview}
+                                    style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
+                                  />
+                                </View>
+                              </ImageMenu>
                             }>
                               <PastedDoc name={a().name} size={64} />
                             </If>
@@ -7932,7 +8071,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                       {...viewerDialog()}
                     >
                       <If when={viewing() != null}>
-                        <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
+                        <ImagePager urls={imageAttachments().map((a) => a.preview)} names={imageAttachments().map((a) => a.name)} start={viewingIndex} onClose={() => viewing.set(null)} />
                       </If>
                     </Dialog>
                   </>
@@ -8202,7 +8341,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         {(route, index) => (
           <NavPage
             testID={`page-${route.name}`}
-            // with the sidebar beside it, a page picked there replaces the view at once; only a page opened from a page slides in
+            // with the sidebar beside it, a page picked there replaces the view at once; a page opened from a page follows the
+            // platform: the system's transition on phones and tablets, at once on desktop
             animation={wide() && index() <= 1 ? "none" : "default"}
             title={titleOf(route)}
             header={systemHeader ? undefined : <Bar route={route} />}
@@ -8363,8 +8503,6 @@ function DropTarget(props: { files: string[] }) {
  * the footer's actions: a destructive one (`danger`) on the leading side, as quiet text, Cancel and the main action
  * on the trailing side.
  */
-/** Close callbacks of the open FormDialogs, newest last: the page-level Escape closes the top one first. */
-const dialogStack: (() => void)[] = [];
 function FormDialog(props: {
   testID: string;
   open: boolean;
@@ -8379,12 +8517,7 @@ function FormDialog(props: {
   scroll?: boolean;
   children: JSX.Element;
 }) {
-  effect(() => {
-    if (!props.open) return;
-    const close = () => untracked(() => props.onClose());
-    dialogStack.push(close);
-    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
-  });
+  dialogLayer(() => props.open, () => props.onClose(), true);
   const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>{props.children}</View>;
   return (
     <Dialog

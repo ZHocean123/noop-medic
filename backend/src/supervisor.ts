@@ -3,7 +3,9 @@
 // tasks that wait on nothing), and only then raises ONE decision card per root cause for what is still stuck.
 // Gates are never touched: a supervisor card never sets gate_override, so merge/release/external messages stay gated.
 import { existsSync, unlinkSync } from "node:fs";
-import { type Cfg, type HostBeat, L, P, journal, list, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
+import { type Cfg, type HostBeat, L, P, atFollowupLimit, journal, list, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
+import { withdrawDecision } from "./decisions";
+import { mergeCardPrs } from "./waits";
 
 export type Meta = Record<string, string>;
 export type Task = { meta: Meta; folder: "waiting" | "blocked"; body?: string };
@@ -196,10 +198,14 @@ export function refreshCardFace(card: Meta, tasks: { id: string; title?: string 
   return { question, body: `${body.slice(0, start + head.length)}${summary}${tail}${body.slice(end)}` };
 }
 
+/** The chat history createOwnerTask (cli.ts) quotes into a task, up to its closing lines or the next section. */
+const QUOTED_CHANNEL = /\n## The channel just before this message\n[\s\S]*?(?=\n\nThis continues T-|\n\nHandle it like |\n## |$)/g;
+
 /** PRs a waiting task exists to land: full PR URLs in its spec (body before the first run log) or waiting_on, plus
-    "<Repo> #N" in its title when the task has a repo. Pure: unit-tested. */
+    "<Repo> #N" in its title when the task has a repo. PRs only mentioned in the quoted channel history belong to other
+    tasks (T-16804 was woken by five of them). Pure: unit-tested. */
 export function trackedPrs(m: Meta, body = ""): string[] {
-  const spec = `${m.title ?? ""}\n${body.split("\n## Run ")[0]}\n${m.waiting_on ?? ""}`;
+  const spec = `${m.title ?? ""}\n${body.split("\n## Run ")[0].replace(QUOTED_CHANNEL, "\n")}\n${m.waiting_on ?? ""}`;
   const out = new Set<string>();
   for (const x of spec.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/g)) out.add(`${x[1]}#${x[2]}`);
   const repo = m.repo?.match(/^[\w.-]+\/[\w.-]+$/)?.[0];
@@ -239,7 +245,64 @@ export const approvalPending = (suites: { status?: string; conclusion?: string |
 const decisionState = (id: string) => existsSync(P("decisions", "open", `${id}.md`)) ? "open" as const
   : existsSync(P("decisions", "closed", `${id}.md`)) ? "closed" as const : undefined;
 
-export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = prState, needsApproval = ciNeedsApproval) {
+export type Withdrawn = { id: string; reason: string };
+/** Withdraw merge cards whose every PR was merged or closed after the card was sent: the owner acted on GitHub, or another
+ *  task closed the PR, and answering would change nothing (D-H0165). Settled before the card was sent → it asks something else
+ *  (`held`, not `created`: a task that asks again refreshes its open card, which keeps the first card's `created`).
+ *  Returns what it withdrew; the caller tells the chat once the hub has accepted it. */
+export function withdrawSettledCards(host: string, readPrState: (ref: string) => string): Withdrawn[] {
+  const out: Withdrawn[] = [];
+  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) {
+    const { meta, body } = readDoc(p);
+    const prs = meta.held ? mergeCardPrs(meta, body) : []; // not held: the judge still has it
+    if (!prs.length) continue;
+    const read = prs.map((r) => readPrState(r).split(" "));
+    if (!read.every(([s]) => s === "MERGED" || s === "CLOSED") || !read.some(([, at]) => Date.parse(at) > Date.parse(meta.held))) continue;
+    const reason = prs.map((r, i) => {
+      const url = `https://github.com/${r.replace("#", "/pull/")}`;
+      return read[i][0] === "MERGED" ? L(`${url} is already merged`, `${url} 已合并`) : L(`${url} is already closed`, `${url} 已关闭`);
+    }).join(L("; ", "；"));
+    if (withdrawDecision(meta.id, reason, "supervisor")) continue;
+    journal(host, L(`↩️ ${meta.id} withdrawn: ${reason}`, `↩️ ${meta.id} 已撤回：${reason}`));
+    out.push({ id: meta.id, reason });
+  }
+  return out;
+}
+
+/** A laptop that naps comes back within minutes: leave its tasks alone that long. */
+const RELEASE_PARKED_MS = 30 * 60_000;
+
+/** Let any machine wind up a parked follow-up whose every PR was merged or closed since it was queued. It was mostly made to
+ *  check that PR before the merge, on a machine that is offline (2026-12-25: 5 of 14 tasks parked for one sleeping laptop were
+ *  such checks). An agent decides, not this pass: the PR may only be background to work that is still open. Left alone: what the
+ *  owner asked for, a machine named in `host`, and a task whose remaining work could not become a follow-up. */
+export function releaseSettledParked(cfg: Cfg, host: string, t: number, readPrState: (ref: string) => string): number {
+  let n = 0;
+  for (const path of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
+    const { meta, body } = readDoc(path);
+    if (!(t - Date.parse(meta.parked ?? "") >= RELEASE_PARKED_MS) || !meta.source?.startsWith("followup:") || !meta.requires
+      || (meta.host && meta.host !== "any") || atFollowupLimit(meta, cfg)) continue;
+    const prs = trackedPrs(meta, body);
+    const signature = prs.slice().sort().join(",");
+    if (!prs.length || meta.supervisor_released === signature) continue;
+    const read = prs.map((r) => readPrState(r).split(" "));
+    if (!read.every(([s]) => s === "MERGED" || s === "CLOSED") || settledBeforeTask(meta, read.map(([, at]) => at))) continue;
+    // a parent wakes once its children are done and does not wait for a child's own follow-up, so the rest goes back to it
+    const rest = meta.parent ? "return done and say in the summary what is left, so that the parent task can plan it"
+      : `return done with one follow-up that carries the rest and \`requires: ${meta.requires}\``;
+    writeDoc(path, { ...meta, requires: undefined, soft_pins: undefined, parked: undefined, parked_noted: undefined,
+      unservable_since: undefined, unservable: undefined, resumed: "yes", supervisor_released: signature },
+      `${body}\n\n> Supervisor (${now()}): ${prs.map((r, i) => `${r} is ${read[i][0].toLowerCase()}`).join(", ")}, and no machine online has what this task needs (${meta.requires}). It may now run on any machine, only to wind it up. ` +
+      `If it exists to check or land these PRs, do not run the check: return done and name what was not checked. If other work remains that needs ${meta.requires}, do not attempt it here and do not return waiting: ${rest}.\n`);
+    journal(host, L(`🧭 supervisor: ${meta.id} can finish on any machine, ${prs.join(", ")} already settled`, `🧭 supervisor: ${meta.id} 改由任意机器收尾，${prs.join("、")} 已合并或关闭`));
+    n++;
+  }
+  return n;
+}
+
+export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = prState, needsApproval = ciNeedsApproval,
+  withdrawn: Withdrawn[] = []) {
+  withdrawn.push(...withdrawSettledCards(host, readPrState)); // first: the tasks it wakes are no longer blocked below
   const s = cfg.supervisor ?? {};
   const retired: string[] = s.retired_hosts ?? cfg.fleet?.retired_hosts ?? [];
   const ctx: Ctx = {
@@ -290,6 +353,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     tasks.splice(tasks.indexOf(task), 1);
     journal(host, L(`🧭 supervisor: ${task.meta.id} resumed, ${prs.join(", ")} already merged`, `🧭 supervisor: ${task.meta.id} 唤醒核对收尾，${prs.join("、")} 已合并`)); merged++;
   }
+  merged += releaseSettledParked(cfg, host, t, readPrState);
   for (const task of tasks) { // A machine wait on CI that GitHub holds for approval never ends by itself: tell the owner once.
     const m = task.meta;
     if (task.folder !== "waiting" || m.children || m.wait_kind === "human") continue;

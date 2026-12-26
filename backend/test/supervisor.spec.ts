@@ -394,6 +394,17 @@ test("trackedPrs reads PR urls from spec and repo #N from title, not from run lo
   expect(trackedPrs({ title: "NSH #1846：放大后变糊" }, "no pr yet")).toEqual([]);
 });
 
+test("trackedPrs ignores PRs that only appear in the quoted channel history", () => {
+  const pr = (n: number) => `https://github.com/longbridge/nsh/pull/${n}`;
+  const body = (asked: string, end: string) => `The owner (CEO) said in chat:\n\n> ${asked}\n\n## The channel just before this message\nThe owner writes tersely.\n\n- [14:59] Pigsy (T-1): merged ${pr(1)}\n- [15:05] Pigsy (T-2): opened ${pr(2)}\n${end}`;
+  const handle = "\nHandle it like a capable chief of staff.";
+  expect(trackedPrs({ title: "Send a link" }, body("send this link", handle))).toEqual([]);
+  // the owner's own message, the lines after the history and waiting_on still count
+  expect(trackedPrs({ title: "x" }, body(`merge ${pr(3)}`, `\nThis continues T-9 (done): see ${pr(4)}\n${handle}`))).toEqual(["longbridge/nsh#3", "longbridge/nsh#4"]);
+  expect(trackedPrs({ title: "x", waiting_on: `CI of ${pr(2)}` }, body("fix it", handle))).toEqual(["longbridge/nsh#2"]);
+  expect(trackedPrs({ title: "x" }, body("fix it", `${handle}\n\n## Owner added\n${pr(5)}`))).toEqual(["longbridge/nsh#5"]);
+});
+
 
 test("merged PRs wake a task once for acceptance checks; waiting again afterwards closes it with a verification gap", () => {
   const id = "T-9406-test";
@@ -450,6 +461,39 @@ test("PRs merged before the task was created are background: they never wake or 
     expect(readDoc(inbox).meta.supervisor_merged_prs).toBe("acme/core-api#7,acme/core-api#8");
   } finally {
     for (const path of [waiting, blocked, inbox, ...done]) rmSync(path, { force: true });
+  }
+});
+
+import { releaseSettledParked } from "../src/supervisor";
+test("a parked follow-up whose PRs are all settled is wound up on any machine", () => {
+  const created = new Date(NOW - 2 * H).toISOString(), parked = new Date(NOW - H).toISOString();
+  const after = new Date(NOW - H).toISOString(), before = new Date(NOW - 3 * H).toISOString();
+  const id = (n: number) => `T-9905${n}-test`, inbox = (n: number) => P("tasks", "inbox", `${id(n)}.md`);
+  const add = (n: number, m: Record<string, string> = {}, pr = 7) => writeDoc(inbox(n), { id: id(n), title: "Measure on the Mac", agent: "lead", host: "any",
+    requires: "bench,os:macos", source: "followup:T-1", created, parked, parked_noted: "bench,os:macos", ...m }, `Measure https://github.com/acme/core-api/pull/${pr} before it merges.`);
+  const states = (r: string) => r.endsWith("#7") ? `MERGED ${after}` : r.endsWith("#8") ? "OPEN " : r.endsWith("#9") ? `CLOSED ${before}` : "";
+  const release = () => releaseSettledParked({}, "test", NOW, states);
+  const kept: [string, Record<string, string>, number?][] = [
+    ["its PR is still open", {}, 8], ["the PR was settled before the task was queued", {}, 9], ["GitHub could not be read", {}, 10],
+    ["the owner asked for it", { source: "owner@chat" }], ["the owner named the machine", { host: "macbook" }],
+    ["a machine for it is online", { parked: "" }], ["the machine left a moment ago", { parked: new Date(NOW - 60_000).toISOString() }],
+    ["its remaining work could not become a follow-up", { depth: "4" }],
+  ];
+  try {
+    add(0);
+    add(1, { supervisor_merged_prs: "acme/core-api#7", parent: "T-1" }); // woken by the merge before it was parked
+    kept.forEach(([, m, pr], i) => add(i + 2, m, pr));
+    expect(release()).toBe(2);
+    const { meta, body } = readDoc(inbox(0));
+    expect([meta.requires, meta.parked, meta.parked_noted].filter(Boolean)).toEqual([]);
+    expect(body).toContain("acme/core-api#7 is merged");
+    expect(body).toContain("requires: bench,os:macos");
+    expect(readDoc(inbox(1)).body).toContain("the parent task can plan it");
+    kept.forEach(([why], i) => expect([why, readDoc(inbox(i + 2)).meta.requires]).toEqual([why, "bench,os:macos"]));
+    writeDoc(inbox(0), { ...meta, requires: "bench", parked }, body); // put back on the machine: the same PRs release it once
+    expect(release()).toBe(0);
+  } finally {
+    for (let n = 0; n < kept.length + 2; n++) rmSync(inbox(n), { force: true });
   }
 });
 

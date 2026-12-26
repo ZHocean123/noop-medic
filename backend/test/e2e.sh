@@ -2,6 +2,7 @@
 # End-to-end: sandbox data mirror synced to an offline fake of the Worker files API
 # (HUB_SYNC_FAKE = the real backend/cloud/src/files.ts over a local SQLite file), fake agent CLIs, run ticks.
 set -euo pipefail
+unset NOOP_AGENT # an agent runs this too, and `noop decide` answers for the owner only
 trap 'echo "FAIL: e2e.sh line $LINENO: $BASH_COMMAND" >&2' ERR
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -26,6 +27,12 @@ elif grep -q "^# Task T-[0-9]*: SPLIT" <<<"$p" && ! grep -q "Results from delega
 ```'
 elif grep -q "^# Task T-[0-9]*: part" <<<"$p"; then echo '```json
 {"status":"done","summary":"part finished"}
+```'
+elif grep -q "^# Task T-[0-9]*: PARKME" <<<"$p" && ! grep -q "please finish" <<<"$p"; then echo '```json
+{"status":"waiting","summary":"parked run '$(date +%s%N)'","waiting_on":"CI","wait_kind":"ci","wait_minutes":60}
+```'
+elif grep -q "^# Task T-[0-9]*: PARKME" <<<"$p"; then echo '```json
+{"status":"done","summary":"no changes, finished as asked"}
 ```'
 elif grep -q "^# Task T-[0-9]*: ASKME" <<<"$p"; then echo '```json
 {"status":"needs_decision","summary":"prepared","question":"Ship it?","options":["A: yes","B: no"],"recommendation":"A","lessons":["owner likes options"]}
@@ -56,6 +63,7 @@ hub add "windows only" -r os:windows >/dev/null
 # how many tasks one tick runs depends on the host load (a busy macOS runner runs one), so tick until a condition holds
 tick_until() { for _ in 1 2 3 4 5 6 7 8; do hub tick >/dev/null; eval "$1" && return; done; }
 tick_until "test -f tasks/done/T-0001.md && grep -qs held: decisions/open/D-0001.md"
+[ "$(uname)" != Linux ] || test -d "$W/tmp/T-0001" # its own temp folder, not /tmp
 hub status
 test -f tasks/done/T-0001.md || { echo "FAIL: T-0001 should be done"; exit 1; }
 test -f tasks/blocked/T-0002.md && test -f decisions/open/D-0001.md
@@ -94,6 +102,18 @@ tick_until "test -f tasks/done/$DT.md"
 grep -q "⚠ $DT.*followups.*child task" journal/*.md
 grep -q "Followups not created" tasks/done/$DT.md
 grep -qs "source: followup:$DT" tasks/*/*.md && { echo "FAIL: a followup was created past the depth limit"; exit 1; }
+# a routine's results stay quiet, except the one that answers a message the owner added to it
+PK=$(bun -e "import {newTask} from '$SRC/src/core.ts'; console.log(newTask('PARKME','x',{source:'routine:watch'}))")
+kinds() { bun -e "import {feed} from '$SRC/src/server.ts'; console.log(feed().filter(e=>e.ref==='$PK').map(e=>e.kind).join(','))"; }
+say() { bun -e "import {addFollowUp} from '$SRC/src/brain.ts'; import {commitPush} from '$SRC/src/core.ts'; addFollowUp('tasks/waiting/$PK.md','$1',true); await commitPush('say')"; }
+wake() { bun -e "import {wakeParents} from '$SRC/src/cli.ts'; import {commitPush} from '$SRC/src/core.ts'; wakeParents('pc', new Set(['$PK'])); await commitPush('wake')"; test -f tasks/inbox/$PK.md; }
+tick_until "test -f tasks/waiting/$PK.md"; test "$(kinds)" = system
+say "where are the notes?"
+tick_until "test -f tasks/waiting/$PK.md"; test "$(kinds)" = system,notice
+wake
+tick_until "test -f tasks/waiting/$PK.md"; test "$(kinds)" = system,notice,system
+say "please finish"
+tick_until "test -f tasks/done/$PK.md"; test "$(kinds)" = system,notice,system,notice
 # a second host joins and mirrors the same data
 NOOP_HOME="$W/w2" HUB_DATA="$W/w2/data" HUB_HOST=w2 bun "$SRC/src/cli.ts" init --worker http://unused --token x >/dev/null
 cmp tasks/done/T-0001.md "$W/w2/data/tasks/done/T-0001.md"

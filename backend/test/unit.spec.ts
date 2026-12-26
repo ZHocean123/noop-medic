@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
-import { matches, signature, type Cfg } from "../src/core";
+import { matches, P, signature, type Cfg } from "../src/core";
 import { dirtyPaths } from "../src/setup";
-import { RUN_LIMIT, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages, planOf } from "../src/runner";
+import { RUN_LIMIT, buildPrompt, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages, planOf } from "../src/runner";
 import { shellBash } from "../src/shell";
 import { tooManyWakes } from "../src/waits";
 
@@ -72,6 +72,12 @@ test("external signature links the Noop name to its site", () => {
   expect(signature("lead", "host", cfg)).toBe(
     "🤖 [Noop](https://huacnlee.github.io/noop) (lead) · AI agent acting for @huacnlee",
   );
+  expect(signature("lead", "host", cfg, "claude-opus-5-6")).toBe(
+    "🤖 [Noop](https://huacnlee.github.io/noop) (lead) · Opus 5.6 acting for @huacnlee",
+  );
+  mkdirSync(P("agents"), { recursive: true });
+  // the prompt is where agents read it: the run's model has to reach it
+  expect(buildPrompt({ id: "T-1", title: "x", agent: "lead", model: "claude-opus-5-6" }, "b", cfg)).toContain("(lead) · Opus 5.6 acting for @huacnlee");
 });
 
 test("external signature never mentions the template's placeholder login", () => {
@@ -293,6 +299,18 @@ test("restart throttle: at most one voluntary restart per hour unless forced", a
   expect(restartAllowed(false, f, t + 31 * 60_000)).toBe(true);
 });
 
+// huacnlee-omarchy-lb, 2026-12-23: never idle, so it never looked, and ran 10 hours behind 12 merged fixes.
+test("a host that is never idle still checks for new framework code after a few hours", async () => {
+  const { updateDue } = await import("../src/cli");
+  const t = Date.parse("2026-12-24T00:00:00Z"), h = 3600_000;
+  const at = { everyMs: h / 2, busyMs: 6 * h, now: t };
+  expect(updateDue({ ...at, running: 0, last: t - h })).toBe(true);
+  expect(updateDue({ ...at, running: 0, last: t - h / 4 })).toBe(false);
+  expect(updateDue({ ...at, running: 3, last: t - 5 * h })).toBe(false);
+  expect(updateDue({ ...at, running: 3, last: t - 7 * h })).toBe(true);
+  expect(updateDue({ ...at, running: 3, last: t - 7 * h, everyMs: 12 * h })).toBe(false); // the owner set a longer interval
+});
+
 test("selfUpdate defers while tasks run on this host", async () => {
   const { selfUpdate } = await import("../src/setup");
   expect(await selfUpdate({ busy: 2 })).toBe(false);
@@ -335,14 +353,15 @@ test("a run refused only on timeouts is the host's load, anything else is the co
 
 test("a release's test suite that never exits is stopped at its deadline, children included", async () => {
   const { runWithDeadline } = await import("../src/setup");
+  const { shellBash } = await import("../src/shell"); // the Windows service has no sh on PATH, only Git\cmd
   // 2026-12-07: a hung `bun test` held self-update, and with it the heartbeat, for 35 h
   const started = Date.now();
-  const hung = await runWithDeadline(["sh", "-c", "echo started; sleep 30 & wait"], tmpdir(), 300);
+  const hung = await runWithDeadline([shellBash(), "-c", "echo started; sleep 30 & wait"], tmpdir(), 2_000); // under load bash took over 300 ms to echo
   expect(hung.timedOut).toBe(true);
   expect(hung.exitCode).not.toBe(0);
   expect(hung.stdout).toContain("started");
-  expect(Date.now() - started).toBeLessThan(5_000);
-  const ok = await runWithDeadline(["sh", "-c", "echo done"], tmpdir(), 5_000);
+  expect(Date.now() - started).toBeLessThan(10_000);
+  const ok = await runWithDeadline([shellBash(), "-c", "echo done"], tmpdir(), 5_000);
   expect(ok).toEqual({ exitCode: 0, stdout: "done\n", stderr: "", timedOut: false });
 });
 
@@ -1288,7 +1307,8 @@ test("bench lease: pauses other agents' trees, never the measuring agent's ances
   expect(pauseTargets([10, 99], table, 12)).toEqual([]); // the agent itself and a gone pid: nothing to pause
 });
 
-test("bench lease: a lease left by a dead holder resumes what it paused", async () => {
+// noop bench cannot pause agents on Windows (no SIGSTOP)
+test.skipIf(process.platform === "win32")("bench lease: a lease left by a dead holder resumes what it paused", async () => {
   const { recoverLease, leaseHeld, LEASE_FILE } = await import("../src/bench");
   const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
   const { dirname } = await import("node:path");
@@ -1328,7 +1348,7 @@ test("bench lease: noop bench refuses a --max outside 1-120 minutes", async () =
   expect(await benchCmd(["--"])).toBe(2);
 });
 
-test("bench lease: noop bench pauses a registered agent only for the command", async () => {
+test.skipIf(process.platform === "win32")("bench lease: noop bench pauses a registered agent only for the command", async () => {
   const { benchCmd, registerAgent, unregisterAgent, LEASE_FILE } = await import("../src/bench");
   const { existsSync } = await import("node:fs");
   const other = Bun.spawn(["sleep", "30"]);
@@ -1397,7 +1417,7 @@ test("an update overrides local edits, commits and branches, keeping a copy of e
   await $`git clone -q ${origin} ${dev}`.quiet();
   writeFileSync(join(dev, "a.ts"), "v1\n");
   await git(dev, "add", "."); await git(dev, "commit", "-qm", "v1"); await git(dev, "push", "-q", "origin", "HEAD:main");
-  await $`git clone -q ${origin} ${install}`.quiet();
+  await $`git clone -q -c core.autocrlf=false ${origin} ${install}`.quiet(); // Git for Windows would check out CRLF
   writeFileSync(join(dev, "a.ts"), "v2\n");
   await git(dev, "commit", "-qam", "v2"); await git(dev, "push", "-q", "origin", "HEAD:main");
   await git(install, "fetch", "-q");
@@ -1457,7 +1477,7 @@ test("an update overrides local edits, commits and branches, keeping a copy of e
   r = await forceToUpstream(install, "main", "origin/main", backup);
   expect(r.ok).toBe(true);
   expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).toBe(detached);
-});
+}, 180_000); // dozens of git spawns: ~5 s idle, but over 60 s on this suite's self-update runs at load 20-40/8 cores with swap full
 
 test("a TodoWrite list becomes the run's plan, the step in progress named by its active form", () => {
   expect(planOf({ todos: [
