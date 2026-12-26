@@ -236,9 +236,12 @@ test("owner accepted recommendation counts lower-case answers and option labels"
   closed("D-0006", "A", "1,2,3", "A: engine | B: edges | C: walkthrough | D: OMS");
   closed("D-0007", "1", "全部", "1. attribution | 2. verify");
   closed("D-0008", "A", "1，2  但是注意从最新提交创建分支", "A: engine | B: issues");
+  // an unreadable option label ("A（推荐）：…") keeps its slot: "B" is still an override of recommendation A, "A" accepts it
+  closed("D-0009", "A", "B", "A（推荐）：Fix it first | B：Merge as is | C：Close");
+  closed("D-0010", "A", "A", "A（推荐）：Fix it first | B：Merge as is | C：Close");
   writeDoc(P("decisions", "closed", "D-0005.md"), {
     id: "D-0005", task: "T-0005", agent, kind: "menu", answered: at(5), answered_by: "system", recommendation: "A", answer: "A",
   }, "q");
   const m = M.computeMetrics(7);
-  expect(m.decisions.owner_accepted_recommendation).toEqual({ [agent]: 5 });
+  expect(m.decisions.owner_accepted_recommendation).toEqual({ [agent]: 6 });
 });

@@ -125,9 +125,11 @@ export function choice(s: string | undefined): string {
   return m ? m[1].replace(/\s/g, "").replace(/，/g, ",").toUpperCase() : t.toLowerCase();
 }
 
-/** Option labels in the order offered ("A: x | B: y" → ["A","B"]; "1: x | 2: y" → ["1","2"]). */
+/** Option labels in the order offered ("A: x | B: y" → ["A","B"]; "1: x | 2: y" → ["1","2"]). Every option keeps its
+ *  slot even when its label cannot be read ("A（推荐）：x" → the whole option, lower-cased), so mapping a pick by position
+ *  never shifts onto the next option. */
 function optionLabels(options: string | undefined): string[] {
-  return (options ?? "").split(" | ").map((o) => choice(o)).filter((c) => /^([A-Z]|\d+)$/.test(c));
+  return (options ?? "").split(" | ").filter(Boolean).map((o) => choice(o));
 }
 
 /** Map one picked/recommended label onto the offered labels by position (numbers ↔ letters), leaving it alone if unknown. */

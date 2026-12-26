@@ -270,6 +270,23 @@ test("multi-select answers by position or 全部 pick the offered options (D-002
   expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B, a small fix first")).toContain("> B: request changes");
   expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B, a small fix first")).not.toContain("A: merge now");
   expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B，A 不行")).not.toContain("A: merge now");
+  // an option label the parser cannot read must keep its slot: with "A（推荐）：…" first, "A" still means the first option
+  const labelled = "A（推荐）：Fix it first | B：Merge as is | C：Close";
+  expect(chosenOptions(labelled, "A")).toContain("> A（推荐）：Fix it first");
+  expect(chosenOptions(labelled, "A")).not.toContain("Merge as is");
+  expect(chosenOptions(labelled, "1")).toContain("> A（推荐）：Fix it first");
+  expect(chosenOptions(labelled, "1")).not.toContain("Merge as is");
+  expect(chosenOptions(labelled, "2")).toContain("> B：Merge as is");
+  expect(chosenOptions(labelled, "2")).not.toContain("Close");
+  expect(chosenOptions(labelled, "全部")).toContain("> A（推荐）：Fix it first");
+  expect(chosenOptions(labelled, "全部")).toContain("> B：Merge as is");
+  expect(chosenOptions(labelled, "全部")).toContain("> C：Close");
+  expect(pickedLabels(labelled, "2")).toEqual(["B"]);
+  expect(answerAccepts(labelled, "A", "A")).toBe(true);
+  expect(answerAccepts(labelled, "A", "1")).toBe(true);
+  expect(answerAccepts(labelled, "A", "B")).toBe(false);
+  expect(answerAccepts(labelled, "B", "2")).toBe(true);
+  expect(answerAccepts(labelled, "B", "A")).toBe(false);
 });
 test("chosenOptions quotes the picked option text (D-1180)", () => {
   const opts = "A: 不接受，回复作者在应用侧实现 — 不新增公开 API | B: 接受这个 API — 长期兼容 | C: 只接受部分平台";
