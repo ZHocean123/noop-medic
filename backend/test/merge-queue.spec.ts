@@ -23,6 +23,17 @@ let pushed: "base-only" | "resolved" | "new-work" | "unknown"; // what git finds
 const input = (number = 1, over = {}) => ({ repo: REPO, number, headSha: HEAD, method: "squash" as const, subject: `Fix it (#${number})`, body: "Why", ...over });
 const openTasks = () => list(P("tasks", "inbox"), /^T-.*\.md$/).filter((p) => readDoc(p).meta.pr_action === "resolve_conflict_and_merge");
 
+// Every test here runs against this fake, never real git: `work/nsh` names a real remote only for its shape, and a
+// real `git fetch` there pulls the whole longbridge/nsh repo. `setPrRunners` replaces BOTH runners, so a test that
+// overrides just `gh` must pass this one back too, or git falls through to the real thing and the fetch hangs.
+const fakeGit = async (_: string, args: string[]) => {
+  if (pushed === "unknown") return { code: 1, out: "", err: "" };
+  const [own, base, tree] = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
+  const out = args[0] === "rev-list" ? `${live.headRefOid} ${own}${pushed === "new-work" ? "" : ` ${base}`}\n`
+    : args[0] === "rev-parse" ? tree : args[0] === "merge-tree" ? (pushed === "base-only" ? tree : base) : "";
+  return { code: 0, out, err: "" };
+};
+
 beforeEach(() => {
   resetPrCacheForTest();
   for (const d of ["inbox", "active", "waiting", "blocked", "done", "failed"]) mkdirSync(P("tasks", d), { recursive: true });
@@ -40,13 +51,7 @@ beforeEach(() => {
       }
       return { code: 0, out: "{}", err: "" };
     },
-    git: async (_, args) => {
-      if (pushed === "unknown") return { code: 1, out: "", err: "" };
-      const [own, base, tree] = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
-      const out = args[0] === "rev-list" ? `${live.headRefOid} ${own}${pushed === "new-work" ? "" : ` ${base}`}\n`
-        : args[0] === "rev-parse" ? tree : args[0] === "merge-tree" ? (pushed === "base-only" ? tree : base) : "";
-      return { code: 0, out, err: "" };
-    },
+    git: fakeGit,
   });
 });
 afterEach(() => {
@@ -109,7 +114,7 @@ describe("a merge the owner asked for", () => {
       if (args[1] === "view") return { code: 0, out: JSON.stringify({ title: "Fix it", ...live }), err: "" };
       if (args[1] === "merge") { most = Math.max(most, ++now); await Bun.sleep(5); now--; }
       return { code: 0, out: "", err: "" };
-    } });
+    }, git: fakeGit });
     const all = await Promise.all([1, 2, 3].map((n) => ownerMergePr(cfg, input(n))));
     expect(all.every((r) => r.ok && !r.waiting)).toBe(true);
     expect(most).toBe(1);
@@ -162,11 +167,11 @@ describe("a merge the owner asked for", () => {
     live.mergeable = "CONFLICTING";
     await ownerMergePr(cfg, input());
     finish(mergeEntry(`${REPO}#1`)!.taskId!, "Do not merge.");
-    const down = { gh: async () => ({ code: 1, out: "", err: "HTTP 502" }) };
+    const down = { gh: async () => ({ code: 1, out: "", err: "HTTP 502" }), git: fakeGit };
     live.mergeable = "MERGEABLE";
     setPrRunners(down);
     await runMergeQueue(cfg, {}, LATER());
-    setPrRunners({ gh: async (args) => { if (args[1] === "merge") merges.push(args); return { code: 0, out: JSON.stringify({ title: "Fix it", ...live }), err: "" }; } });
+    setPrRunners({ gh: async (args) => { if (args[1] === "merge") merges.push(args); return { code: 0, out: JSON.stringify({ title: "Fix it", ...live }), err: "" }; }, git: fakeGit });
     await runMergeQueue(cfg, {}, LATER());
     expect(merges).toEqual([]);
     expect(mergeEntry(`${REPO}#1`)?.state).toBe("held");
@@ -214,7 +219,7 @@ describe("a merge the owner asked for", () => {
       if (args[1] === "merge") merges.push(args);
       if (args[1] === "view") await dispatchPrAction(cfg, { repo: REPO, number: 1, action: "cancel_merge" });
       return { code: 0, out: JSON.stringify({ title: "Fix it", ...live }), err: "" };
-    } });
+    }, git: fakeGit });
     await ownerMergePr(cfg, input());
     expect(merges).toEqual([]);
     expect(mergeEntries()).toEqual([]);
@@ -302,7 +307,7 @@ describe("a merge the owner asked for", () => {
       if (args[1] === "view") return { code: 0, out: JSON.stringify({ isDraft: false, baseRefName: "main", ...live }), err: "" };
       if (args.includes("PATCH")) patched.push(args.at(-1)!);
       return { code: 0, out: "{}", err: "" };
-    } });
+    }, git: fakeGit });
     await ownerMergePr(cfg, input(1, { subject: "Old (#1)" }));
     live = { ...live, mergeable: "MERGEABLE", title: "Better" };
     finish(mergeEntry(`${REPO}#1`)!.taskId!, `Resolved. merge-head: ${HEAD}`);
@@ -328,7 +333,7 @@ describe("a merge the owner asked for", () => {
       if (args.includes("PATCH")) patched.push(args.at(-1)!);
       if (args[1] === "merge" && !ready) return { code: 1, out: "", err: "HTTP 502" };
       return { code: 0, out: "{}", err: "" };
-    } });
+    }, git: fakeGit });
     await ownerMergePr(cfg, input());
     ready = true; live.title = "Edited meanwhile";
     await runMergeQueue(cfg, {}, LATER());
@@ -369,7 +374,7 @@ describe("a merge the owner asked for", () => {
       }
       if (args[1] === "merge") { if (first) { first = false; return { code: 1, out: "", err: "HTTP 502" }; } merged.push(repo); }
       return { code: 0, out: "", err: "" };
-    } });
+    }, git: fakeGit });
     await ownerMergePr(cfg, input(1, { repo: "b/fine" }));
     const hanging = ownerMergePr(cfg, input(1, { repo: "a/stuck" }));
     await runMergeQueue(cfg, {}, LATER());
@@ -408,7 +413,7 @@ describe("a merge the owner asked for", () => {
       repository: { nameWithOwner: REPO }, author: { login: "alice" }, latestOpinionatedReviews: { nodes: [{ state: "APPROVED", submittedAt: "2026-12-29T00:00:00Z", author: { login: "huacnlee" } }] } };
     setPrRunners({ gh: async (args) => args[1] === "graphql"
       ? { code: 0, out: JSON.stringify({ data: { r0: { pullRequests: { nodes: [node] } } } }), err: "" }
-      : args[1] === "view" ? { code: 0, out: JSON.stringify({ title: "Fix it", ...live }), err: "" } : { code: 1, out: "", err: "HTTP 502" } });
+      : args[1] === "view" ? { code: 0, out: JSON.stringify({ title: "Fix it", ...live }), err: "" } : { code: 1, out: "", err: "HTTP 502" }, git: fakeGit });
     await refreshPrSnapshot({ github: { repos: [REPO] } }, { force: true });
     expect(filterPrs(getPrSnapshot().items, { filter: "ready" }).length).toBe(1);
     await ownerMergePr(cfg, input());
